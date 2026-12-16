@@ -3,7 +3,8 @@ import random
 import math
 import json
 import os
-import socket
+import urllib.request
+import urllib.error
 import hashlib
 import secrets
 import time
@@ -92,5 +93,3 @@ def music_path():
 def play_music():
 
     global music_enabled
-
-    path = music_path()
