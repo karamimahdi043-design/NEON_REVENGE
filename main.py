@@ -2872,55 +2872,100 @@ def _apply_pvp_snapshot(result, code):
 
 
 def _pvp_ws_worker(code, token):
+    """Send movement updates independently from snapshot reception.
+
+    The old loop waited for one server reply after every packet. That made the
+    input rate depend directly on round-trip latency. A dedicated reader now
+    drains snapshots while this worker keeps publishing the newest input state.
+    """
     global pvp_ws_running, pvp_ws_status, pvp_ws_thread, pvp_ping_ms
     if websocket is None:
         pvp_ws_status = "MISSING websocket-client"
         pvp_ws_running = False
         return
+
     url = _pvp_ws_url()
     while online_token == token and online_room and online_room.get("code") == code:
         ws = None
+        reader_stop = threading.Event()
+        reader_thread = None
         try:
             pvp_ws_status = "CONNECTING"
-            ws = websocket.create_connection(url, timeout=4, enable_multithread=True,
-                                             origin="https://neon-revenge.onrender.com")
+            ws = websocket.create_connection(
+                url, timeout=4, enable_multithread=True,
+                origin="https://neon-revenge.onrender.com"
+            )
             ws.send(json.dumps({"action": "auth", "token": token}))
-            auth_raw = ws.recv()
-            auth_result = json.loads(auth_raw)
+            auth_result = json.loads(ws.recv())
             if not auth_result.get("ok"):
                 pvp_ws_status = "AUTH FAILED"
                 break
+
+            def receive_snapshots():
+                global pvp_ws_status
+                while not reader_stop.is_set():
+                    try:
+                        raw = ws.recv()
+                        if raw:
+                            snapshot = json.loads(raw)
+                            _apply_pvp_snapshot(snapshot, code)
+                    except websocket.WebSocketTimeoutException:
+                        continue
+                    except Exception as exc:
+                        if not reader_stop.is_set():
+                            pvp_ws_status = "RECONNECTING: " + str(exc)[:70]
+                        reader_stop.set()
+                        break
+
+            # The reader must be allowed to block; close() wakes it on exit.
+            ws.settimeout(None)
+            reader_thread = threading.Thread(
+                target=receive_snapshots, name="NeonSnapshotReader", daemon=True
+            )
+            reader_thread.start()
             pvp_ws_status = "CONNECTED"
+
             next_send = time.monotonic()
-            while online_token == token and online_room and online_room.get("code") == code:
+            send_interval = 1.0 / 30.0
+            while (
+                not reader_stop.is_set()
+                and online_token == token
+                and online_room
+                and online_room.get("code") == code
+            ):
                 now = time.monotonic()
                 if now < next_send:
-                    time.sleep(min(0.004, next_send-now))
+                    time.sleep(min(0.003, next_send - now))
                     continue
+
                 with pvp_ws_lock:
-                    payload = dict(pvp_ws_payload) if pvp_ws_payload and pvp_ws_payload.get("code") == code else None
-                if payload is None:
-                    time.sleep(0.01)
-                    next_send = time.monotonic() + (1.0/30.0)
-                    continue
-                sent_at = time.monotonic()
-                ws.send(json.dumps(payload, separators=(",", ":")))
-                raw = ws.recv()
-                pvp_ping_ms = int((time.monotonic() - sent_at) * 1000)
-                if raw:
-                    _apply_pvp_snapshot(json.loads(raw), code)
-                next_send = max(next_send + (1.0/30.0), time.monotonic())
+                    payload = (
+                        dict(pvp_ws_payload)
+                        if pvp_ws_payload and pvp_ws_payload.get("code") == code
+                        else None
+                    )
+
+                if payload is not None:
+                    ws.send(json.dumps(payload, separators=(",", ":")))
+
+                next_send = max(next_send + send_interval, time.monotonic())
+
         except Exception as exc:
             pvp_ws_status = "RECONNECTING: " + str(exc)[:90]
             time.sleep(1.0)
         finally:
+            reader_stop.set()
             try:
                 if ws:
                     ws.close()
             except Exception:
                 pass
+            if reader_thread and reader_thread.is_alive():
+                reader_thread.join(timeout=0.25)
+
         if pvp_ws_status == "AUTH FAILED":
             break
+
     pvp_ws_status = "DISCONNECTED"
     pvp_ws_running = False
     pvp_ws_thread = None
@@ -3881,6 +3926,12 @@ while running:
                 touch_dash = False
 
         if event.type == pygame.KEYDOWN:
+            # F10 opens the private developer panel from the lobby/online screens.
+            if event.key == pygame.K_F10 and game_state in ("lobby", "online"):
+                game_state = "admin"
+                admin_focus = "password"
+                continue
+
             if game_state == 'admin':
                 if event.key == pygame.K_ESCAPE:
                     game_state = 'online'
@@ -4795,6 +4846,10 @@ while running:
     elif game_state == "leaderboard":
 
         draw_leaderboard_screen()
+
+    elif game_state == "admin":
+
+        admin_draw()
 
     # =====================================================
     # PVP MATCH
