@@ -37,14 +37,20 @@ COOP_BOSSES = [
 
 
 def db():
-    conn = sqlite3.connect(DB_FILE, timeout=10)
+    # WAL lets readers continue while a short write transaction is committed.
+    # busy_timeout avoids immediate SQLITE_BUSY failures under concurrent users.
+    conn = sqlite3.connect(DB_FILE, timeout=15)
     conn.row_factory = sqlite3.Row
+    conn.execute('PRAGMA busy_timeout=15000')
+    conn.execute('PRAGMA synchronous=NORMAL')
+    conn.execute('PRAGMA foreign_keys=ON')
     return conn
 
 
 def init_db():
     with DB_LOCK:
         conn = db()
+        conn.execute('PRAGMA journal_mode=WAL')
         conn.executescript('''
         CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -91,6 +97,10 @@ def init_db():
             PRIMARY KEY(user_id, day_key), FOREIGN KEY(user_id) REFERENCES users(id)
         );
         ''')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_sessions_user_seen ON sessions(user_id, last_seen)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_match_history_user_created ON match_history(user_id, created_at DESC)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_friend_requests_receiver_status ON friend_requests(receiver_id, status, created_at DESC)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_friends_user ON friends(user_id)')
         conn.commit()
         # Lightweight migration for existing V1-V8 databases.
         for col, definition in (("play_seconds", "REAL NOT NULL DEFAULT 0"), ("play_last", "REAL NOT NULL DEFAULT 0")):
@@ -204,33 +214,77 @@ def handle(req, authenticated_user=None):
             conn.close()
         return response(True, 'Login successful.', username=row['username'], token=token)
 
-    user = authenticated_user or get_user_by_token(req.get('token'))
-    if not user:
-        return response(False, 'Please log in first.')
-
+    # Developer authentication is independent from a normal player login.
+    # The password is supplied by the host environment, never embedded here.
     if action == 'admin_login':
-        if (req.get('admin_password') or '') != ADMIN_PASSWORD:
+        supplied = str(req.get('admin_password') or '')
+        if not ADMIN_PASSWORD or ADMIN_PASSWORD == 'CHANGE_THIS_ADMIN_PASSWORD_BEFORE_DEPLOY':
+            return response(False, 'Developer password is not configured on the server.')
+        if not secrets.compare_digest(supplied, ADMIN_PASSWORD):
             return response(False, 'Invalid developer password.')
         return response(True, 'Developer access granted.')
 
     if action == 'admin_players':
-        if (req.get('admin_password') or '') != ADMIN_PASSWORD:
+        supplied = str(req.get('admin_password') or '')
+        if not ADMIN_PASSWORD or ADMIN_PASSWORD == 'CHANGE_THIS_ADMIN_PASSWORD_BEFORE_DEPLOY':
+            return response(False, 'Developer password is not configured on the server.')
+        if not secrets.compare_digest(supplied, ADMIN_PASSWORD):
             return response(False, 'Invalid developer password.')
         with DB_LOCK:
             conn = db()
-            rows = conn.execute('SELECT id,username,created_at,last_seen,rank_points,play_seconds FROM users ORDER BY id ASC').fetchall()
+            rows = conn.execute('''
+                SELECT id, username, created_at, last_seen, rank_points, play_seconds,
+                       avatar, bio, xp, wins, losses, kills, deaths
+                FROM users ORDER BY id ASC
+            ''').fetchall()
+            history_rows = conn.execute('''
+                SELECT user_id, mode, result, xp_earned, created_at
+                FROM match_history
+                ORDER BY id DESC
+            ''').fetchall()
             conn.close()
+
         now = time.time()
+        histories = {}
+        for h in history_rows:
+            bucket = histories.setdefault(int(h['user_id']), [])
+            if len(bucket) < 10:
+                bucket.append({
+                    'mode': h['mode'], 'result': h['result'],
+                    'xp_earned': int(h['xp_earned'] or 0),
+                    'created_at': float(h['created_at'] or 0)
+                })
+
         players = []
+        total_play_seconds = 0
+        online_count = 0
         for r in rows:
-            online = (now - float(r['last_seen'] or 0)) < 90
             seconds = int(max(0, float(r['play_seconds'] or 0)))
+            online = (now - float(r['last_seen'] or 0)) < 90
+            total_play_seconds += seconds
+            online_count += int(online)
+            xp = int(r['xp'] or 0)
             players.append({
                 'id': int(r['id']), 'username': r['username'], 'online': online,
-                'rank_points': int(r['rank_points'] or 0), 'play_seconds': seconds,
-                'hours': seconds // 3600, 'minutes': (seconds % 3600) // 60
+                'created_at': float(r['created_at'] or 0),
+                'last_seen': float(r['last_seen'] or 0),
+                'rank_points': int(r['rank_points'] or 0),
+                'play_seconds': seconds, 'hours': seconds // 3600,
+                'minutes': (seconds % 3600) // 60,
+                'avatar': int(r['avatar'] or 0), 'bio': r['bio'] or '',
+                'xp': xp, 'level': 1 + xp // 500,
+                'wins': int(r['wins'] or 0), 'losses': int(r['losses'] or 0),
+                'kills': int(r['kills'] or 0), 'deaths': int(r['deaths'] or 0),
+                'match_history': histories.get(int(r['id']), [])
             })
-        return response(True, players=players, total_players=len(players))
+        return response(
+            True, players=players, total_players=len(players),
+            online_players=online_count, total_play_seconds=total_play_seconds
+        )
+
+    user = authenticated_user or get_user_by_token(req.get('token'))
+    if not user:
+        return response(False, 'Please log in first.')
 
     if action == 'resume':
         return response(True, 'Session resumed.', username=user['username'], rank_points=int(user['rank_points']) if 'rank_points' in user.keys() else 0)
@@ -923,15 +977,20 @@ def client_thread(conn, addr):
 
 
 def main():
+    # Legacy TCP mode for local testing only. Render should use the FastAPI app:
+    # uvicorn online_server:app --host 0.0.0.0 --port $PORT
+    import socket
+    host = os.environ.get('HOST', '0.0.0.0')
+    port = int(os.environ.get('PORT', '5050'))
     init_db()
-    print(f'NEON REVENGE online server listening on {HOST}:{PORT}')
+    print(f'NEON REVENGE legacy TCP server listening on {host}:{port}')
     print('Database:', DB_FILE)
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
-        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        server.bind((HOST, PORT))
-        server.listen(50)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server_socket:
+        server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server_socket.bind((host, port))
+        server_socket.listen(50)
         while True:
-            conn, addr = server.accept()
+            conn, addr = server_socket.accept()
             threading.Thread(target=client_thread, args=(conn, addr), daemon=True).start()
 
 
@@ -961,7 +1020,7 @@ def home():
 
 @app.get("/health")
 def health():
-    return {"status": "ok"}
+    return {"status": "ok", "service": "NEON REVENGE", "transport": "websocket"}
 
 @app.post("/api")
 async def api_action(request: Request):
@@ -969,7 +1028,7 @@ async def api_action(request: Request):
         payload = await request.json()
         if not isinstance(payload, dict):
             return JSONResponse({"ok": False, "message": "Invalid request."}, status_code=400)
-        result = handle(payload)
+        result = await run_in_threadpool(handle, payload)
         return JSONResponse(result)
     except Exception as exc:
         # Keep implementation details out of public responses.
@@ -1001,14 +1060,21 @@ async def websocket_match(websocket: WebSocket):
             return
         await websocket.send_json(response(True, "Connected.", authenticated=True))
         last_auth_refresh = time.monotonic()
+        last_match_process = 0.0
+        match_interval = 1.0 / 25.0  # cap each connection at 25 processed updates/sec
         while True:
             payload = await websocket.receive_json()
             if not isinstance(payload, dict) or payload.get("action") != "match_update":
                 await websocket.send_json(response(False, "Unsupported realtime action."))
                 continue
+            now_mono = time.monotonic()
+            if now_mono - last_match_process < match_interval:
+                continue
+            last_match_process = now_mono
+
             # Refresh session activity infrequently rather than querying SQLite
             # for every position/shooting update.
-            if time.monotonic() - last_auth_refresh >= 60.0:
+            if now_mono - last_auth_refresh >= 60.0:
                 refreshed = await run_in_threadpool(get_user_by_token, token)
                 if not refreshed:
                     await websocket.send_json(response(False, "Session expired."))
