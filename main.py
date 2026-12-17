@@ -38,18 +38,18 @@ BIG = pygame.font.SysFont("consolas", 42, bold=True)
 HUGE = pygame.font.SysFont("consolas", 65, bold=True)
 
 WHITE = (240, 245, 255)
-CYAN = (0, 230, 255)
-BLUE = (50, 110, 255)
-PURPLE = (190, 50, 255)
-PINK = (255, 40, 150)
-RED = (255, 65, 70)
-GREEN = (50, 255, 130)
-YELLOW = (255, 220, 60)
-ORANGE = (255, 145, 40)
+CYAN = (115, 190, 205)
+BLUE = (70, 125, 155)
+PURPLE = (105, 135, 145)
+PINK = (190, 105, 95)
+RED = (190, 75, 70)
+GREEN = (120, 190, 125)
+YELLOW = (210, 185, 105)
+ORANGE = (190, 135, 75)
 
-DARK = (7, 9, 20)
-GRID = (18, 24, 45)
-PANEL = (12, 17, 35)
+DARK = (8, 13, 17)
+GRID = (22, 31, 35)
+PANEL = (16, 24, 30)
 
 SAVE_FILE = "neon_revenge_save.json"
 
@@ -2583,6 +2583,14 @@ online_room_code_input = ""
 online_room_mode = "1V1"
 online_room = None
 online_room_message = ""
+online_profile = {}
+online_profile_history = []
+online_daily_mission = {}
+online_profile_bio_edit = ""
+online_profile_avatar_edit = 0
+online_leaderboard = []
+pvp_visual_players = {}
+pvp_ping_ms = None
 online_poll_started = False
 online_poll_lock = threading.Lock()
 pvp_x = 250.0
@@ -2864,7 +2872,7 @@ def _apply_pvp_snapshot(result, code):
 
 
 def _pvp_ws_worker(code, token):
-    global pvp_ws_running, pvp_ws_status, pvp_ws_thread
+    global pvp_ws_running, pvp_ws_status, pvp_ws_thread, pvp_ping_ms
     if websocket is None:
         pvp_ws_status = "MISSING websocket-client"
         pvp_ws_running = False
@@ -2895,8 +2903,10 @@ def _pvp_ws_worker(code, token):
                     time.sleep(0.01)
                     next_send = time.monotonic() + (1.0/30.0)
                     continue
+                sent_at = time.monotonic()
                 ws.send(json.dumps(payload, separators=(",", ":")))
                 raw = ws.recv()
+                pvp_ping_ms = int((time.monotonic() - sent_at) * 1000)
                 if raw:
                     _apply_pvp_snapshot(json.loads(raw), code)
                 next_send = max(next_send + (1.0/30.0), time.monotonic())
@@ -3102,6 +3112,109 @@ def draw_room_lobby():
     draw_text("ESC = LEAVE", SMALL, WHITE, WIDTH-90, 675, True)
 
 
+def online_load_profile():
+    global online_profile, online_profile_history, online_profile_bio_edit, online_profile_avatar_edit, online_daily_mission
+    if not online_token:
+        return
+    result = online_request("profile_get", token=online_token)
+    if result.get("ok"):
+        online_profile = result.get("profile", {})
+        online_profile_history = result.get("history", [])
+        online_profile_bio_edit = online_profile.get("bio", "")
+        online_profile_avatar_edit = int(online_profile.get("avatar", 0))
+    mission = online_request("daily_mission", token=online_token)
+    if mission.get("ok"):
+        online_daily_mission = mission.get("mission", {})
+
+
+def online_claim_daily():
+    global online_message
+    result = online_request("daily_claim", token=online_token)
+    online_message = result.get("message", "Daily reward unavailable.")
+    online_load_profile()
+
+
+def online_save_profile():
+    global online_message, online_profile
+    result = online_request("profile_update", token=online_token,
+                            avatar=online_profile_avatar_edit, bio=online_profile_bio_edit)
+    online_message = result.get("message", "Profile save failed.")
+    if result.get("ok"):
+        online_load_profile()
+
+
+def online_load_leaderboard():
+    global online_leaderboard
+    result = online_request("leaderboard", token=online_token)
+    if result.get("ok"):
+        online_leaderboard = result.get("players", [])
+
+
+def draw_profile_screen():
+    screen.fill((9, 13, 27))
+    draw_text("PLAYER PROFILE", HUGE, CYAN, WIDTH//2, 55, True)
+    pygame.draw.rect(screen, (19, 27, 47), (WIDTH//2-410, 115, 820, 540), border_radius=18)
+    pygame.draw.rect(screen, CYAN, (WIDTH//2-410, 115, 820, 540), 2, border_radius=18)
+    p = online_profile or {}
+    avatar_colors = [CYAN, PINK, PURPLE, GREEN, ORANGE, BLUE, YELLOW, (210,220,235)]
+    ax, ay = WIDTH//2-285, 235
+    pygame.draw.circle(screen, avatar_colors[online_profile_avatar_edit % len(avatar_colors)], (ax, ay), 65)
+    pygame.draw.circle(screen, WHITE, (ax, ay), 65, 3)
+    draw_text(f"{online_profile_avatar_edit+1:02d}", BIG, DARK, ax, ay, True)
+    draw_text("AVATAR", SMALL, CYAN, ax, ay+92, True)
+    draw_text("LEFT / RIGHT TO CHANGE", SMALL, WHITE, ax, ay+120, True)
+    draw_text(p.get("username", online_username), BIG, WHITE, WIDTH//2+100, 160, True)
+    draw_text(f"LEVEL {p.get('level',1)}   •   {p.get('xp',0)} XP", FONT, YELLOW, WIDTH//2+100, 205, True)
+    pygame.draw.rect(screen, (50,60,78), (WIDTH//2-5, 230, 330, 14), border_radius=7)
+    pygame.draw.rect(screen, GREEN, (WIDTH//2-5, 230, int(330*min(1,p.get('level_progress',0)/500)), 14), border_radius=7)
+    stats = [("WINS",p.get('wins',0)),("LOSSES",p.get('losses',0)),("KILLS",p.get('kills',0)),("DEATHS",p.get('deaths',0)),("RANK POINTS",p.get('rank_points',0))]
+    for i,(label,value) in enumerate(stats):
+        col=i%3; row=i//3
+        x=WIDTH//2-250+col*205; y=330+row*75
+        pygame.draw.rect(screen,(12,19,35),(x,y,180,58),border_radius=9)
+        draw_text(label,SMALL,(150,170,195),x+90,y+17,True)
+        draw_text(str(value),FONT,CYAN,x+90,y+41,True)
+    history_items = online_profile_history[:2]
+    for i, item in enumerate(history_items):
+        draw_text(f"RECENT: {item.get('mode','MATCH')}  {item.get('result','--')}  +{item.get('xp_earned',0)} XP", SMALL, GREEN if item.get('result') == 'VICTORY' else (170,180,195), WIDTH//2-350, 475+i*20)
+    mission = online_daily_mission or {}
+    mission_text = f"DAILY: {mission.get('title','Complete one online match')}  {mission.get('progress',0)}/{mission.get('target',1)}  +{mission.get('reward',80)} XP"
+    draw_text(mission_text, SMALL, YELLOW, WIDTH//2+15, 475)
+    if mission.get('complete') and not mission.get('claimed'):
+        claim_btn=pygame.Rect(WIDTH//2+330,495,120,28)
+        pygame.draw.rect(screen,GREEN,claim_btn,border_radius=6)
+        draw_text("CLAIM XP",SMALL,DARK,claim_btn.centerx,claim_btn.centery,True)
+    draw_text("BIO (MAX 80 CHARACTERS)", SMALL, CYAN, WIDTH//2-350, 525)
+    pygame.draw.rect(screen, DARK, (WIDTH//2-350, 545, 700, 38), border_radius=7)
+    pygame.draw.rect(screen, PURPLE, (WIDTH//2-350, 545, 700, 38), 2, border_radius=7)
+    draw_text(online_profile_bio_edit or "Write a short bio...", SMALL, WHITE if online_profile_bio_edit else (105,115,135), WIDTH//2-335, 564)
+    save_btn=pygame.Rect(WIDTH//2+190,590,150,42)
+    back_btn=pygame.Rect(WIDTH//2-340,590,150,42)
+    pygame.draw.rect(screen,GREEN,save_btn,border_radius=8); draw_text("SAVE PROFILE",SMALL,DARK,save_btn.centerx,save_btn.centery,True)
+    pygame.draw.rect(screen,(70,80,100),back_btn,border_radius=8); draw_text("BACK",SMALL,WHITE,back_btn.centerx,back_btn.centery,True)
+    draw_text("Click the bio field to edit it. Your profile is stored on the game server.",SMALL,(150,165,185),WIDTH//2,650,True)
+
+
+def draw_leaderboard_screen():
+    screen.fill((9, 13, 27))
+    draw_text("GLOBAL LEADERBOARD", HUGE, CYAN, WIDTH//2, 55, True)
+    draw_text("TOP 20 PLAYERS  •  RANK POINTS", SMALL, YELLOW, WIDTH//2, 105, True)
+    pygame.draw.rect(screen,(19,27,47),(WIDTH//2-450,135,900,475),border_radius=16)
+    for i,item in enumerate(online_leaderboard[:12]):
+        y=160+i*34
+        if i==0: color=YELLOW
+        elif i<3: color=CYAN
+        else: color=WHITE
+        draw_text(f"#{i+1:02d}",SMALL,color,WIDTH//2-400,y)
+        draw_text(item.get('username','?')[:20],FONT,color,WIDTH//2-320,y)
+        draw_text(f"LV {item.get('level',1)}",SMALL,WHITE,WIDTH//2+5,y)
+        draw_text(f"W {item.get('wins',0)}",SMALL,GREEN,WIDTH//2+110,y)
+        draw_text(f"{item.get('rank_points',0)} RP",SMALL,YELLOW,WIDTH//2+260,y)
+    back_btn=pygame.Rect(WIDTH//2-90,630,180,42)
+    pygame.draw.rect(screen,(70,80,100),back_btn,border_radius=8)
+    draw_text("BACK",SMALL,WHITE,back_btn.centerx,back_btn.centery,True)
+
+
 def draw_online():
     if online_room:
         draw_room_lobby()
@@ -3115,6 +3228,12 @@ def draw_online():
         pygame.draw.rect(screen, GREEN, (35, 145, WIDTH - 70, 490), 2, border_radius=14)
         draw_text(f"SIGNED IN: {online_username}", FONT, GREEN, 60, 175)
         draw_text(f"RANK: {rank_title(online_rank_points)}  •  {online_rank_points} RP", SMALL, YELLOW, 60, 195)
+        profile_btn = pygame.Rect(820, 160, 125, 34)
+        board_btn = pygame.Rect(955, 160, 125, 34)
+        pygame.draw.rect(screen, PURPLE, profile_btn, border_radius=7)
+        pygame.draw.rect(screen, BLUE, board_btn, border_radius=7)
+        draw_text("MY PROFILE", SMALL, WHITE, profile_btn.centerx, profile_btn.centery, True)
+        draw_text("RANKINGS", SMALL, WHITE, board_btn.centerx, board_btn.centery, True)
 
         draw_text("SEARCH PLAYER", SMALL, CYAN, 60, 215)
         search_rect = pygame.Rect(60, 235, 300, 42)
@@ -3215,7 +3334,7 @@ def draw_online():
     draw_text("ENTER = SUBMIT   ESC = BACK",SMALL,WHITE,WIDTH//2,565,True)
 
 def draw_pvp_match():
-    global pvp_hp
+    global pvp_hp, pvp_visual_players
     screen.fill(DARK)
     for x in range(0, WIDTH, 50):
         pygame.draw.line(screen, GRID, (x, 80), (x, HEIGHT), 1)
@@ -3225,13 +3344,26 @@ def draw_pvp_match():
     draw_text("NEON BATTLE", BIG, CYAN, WIDTH//2, 35, True)
     draw_text(f"YOU: {max(0,pvp_hp)} HP", FONT, GREEN, 80, 45)
     draw_text(f"{online_room.get('mode','1V1') if online_room else ''}", SMALL, PURPLE, WIDTH-70, 45, True)
+    draw_text(f"PING: {pvp_ping_ms if pvp_ping_ms is not None else '--'} ms", SMALL, GREEN if pvp_ping_ms is not None and pvp_ping_ms < 100 else YELLOW, WIDTH-135, 72, True)
     players=online_room.get("players",{}) if online_room else {}
     me=players.get(online_username)
     if me: pvp_hp=me.get("hp",pvp_hp)
     for b in online_room.get("bullets",[]) if online_room else []:
         pygame.draw.circle(screen, CYAN if b.get('owner')==online_username else PINK, (int(b['x']),int(b['y'])), 5)
+    frame_dt = min(0.1, max(0.001, clock.get_time() / 1000.0))
     for name,pd in players.items():
-        x,y=int(pd['x']),int(pd['y'])
+        target_x, target_y = float(pd['x']), float(pd['y'])
+        if name == online_username:
+            x, y = int(target_x), int(target_y)
+        else:
+            visual = pvp_visual_players.get(name)
+            if visual is None:
+                visual = [target_x, target_y]
+                pvp_visual_players[name] = visual
+            smooth = min(1.0, frame_dt * 14.0)
+            visual[0] += (target_x - visual[0]) * smooth
+            visual[1] += (target_y - visual[1]) * smooth
+            x, y = int(visual[0]), int(visual[1])
         team=pd.get('team',1)
         col=CYAN if team==1 else PINK
         if name==online_username: col=WHITE
@@ -3502,6 +3634,10 @@ while running:
             if admin_focus == 'password' and len(admin_password_input) < 40:
                 admin_password_input += event.text
 
+        if event.type == pygame.TEXTINPUT and game_state == "profile":
+            if len(online_profile_bio_edit) < 80 and event.text not in "\r\n\t":
+                online_profile_bio_edit += event.text
+
         if event.type == pygame.TEXTINPUT and game_state == "online":
             if online_token and online_focus == "search":
                 if len(online_search) < 20:
@@ -3547,6 +3683,24 @@ while running:
                     admin_login()
                 elif admin_unlocked and refresh_btn.collidepoint(mx,my):
                     admin_load_players()
+            elif game_state == "profile":
+                save_btn=pygame.Rect(WIDTH//2+190,590,150,42)
+                back_btn=pygame.Rect(WIDTH//2-340,590,150,42)
+                bio_rect=pygame.Rect(WIDTH//2-350,545,700,38)
+                claim_btn=pygame.Rect(WIDTH//2+330,495,120,28)
+                if claim_btn.collidepoint(mx,my) and online_daily_mission.get("complete") and not online_daily_mission.get("claimed"):
+                    online_claim_daily()
+                elif save_btn.collidepoint(mx,my):
+                    online_save_profile()
+                elif back_btn.collidepoint(mx,my):
+                    game_state="online"
+                elif bio_rect.collidepoint(mx,my):
+                    online_profile_focus="bio"
+
+            elif game_state == "leaderboard":
+                if pygame.Rect(WIDTH//2-90,630,180,42).collidepoint(mx,my):
+                    game_state="online"
+
             elif game_state == "online":
                 if online_token:
                     if online_room:
@@ -3568,56 +3722,65 @@ while running:
                         if leave_btn.collidepoint(mx,my):
                             online_leave_room()
                     else:
-                        search_rect=pygame.Rect(60,235,300,42)
-                        search_btn=pygame.Rect(370,235,100,42)
-                        b1=pygame.Rect(60,525,180,45)
-                        b2=pygame.Rect(250,525,180,45)
-                        b3=pygame.Rect(440,525,240,45)
-                        room_rect=pygame.Rect(60,610,170,38)
-                        join_btn=pygame.Rect(240,610,130,38)
-                        if search_rect.collidepoint(mx,my):
-                            online_focus="search"
-                        elif search_btn.collidepoint(mx,my):
-                            online_search_players()
-                        elif b1.collidepoint(mx,my):
-                            online_create_room("1V1")
-                        elif b2.collidepoint(mx,my):
-                            online_create_room("2V2")
-                        elif b3.collidepoint(mx,my):
-                            online_create_room("RANKED_COOP")
-                        elif pygame.Rect(760,610,270,38).collidepoint(mx,my):
-                            game_state = 'admin'
-                            admin_focus = 'password'
-                            admin_password_input = ''
-                            admin_unlocked = False
-                            admin_players = []
-                            admin_message = ''
-                        elif room_rect.collidepoint(mx,my):
-                            online_focus="room_code"
-                        elif join_btn.collidepoint(mx,my):
-                            online_join_room()
+                        profile_btn = pygame.Rect(820,160,125,34)
+                        board_btn = pygame.Rect(955,160,125,34)
+                        if profile_btn.collidepoint(mx,my):
+                            online_load_profile()
+                            game_state = "profile"
+                        elif board_btn.collidepoint(mx,my):
+                            online_load_leaderboard()
+                            game_state = "leaderboard"
                         else:
-                            y=335
-                            for result in online_results[:4]:
-                                req=pygame.Rect(315,y-12,150,32)
-                                if req.collidepoint(mx,my):
-                                    online_send_friend_request(result.get("username","")); break
-                                y+=42
-                            iy=245
-                            for inv in online_room_invites[:5]:
-                                btn=pygame.Rect(790,iy-13,85,30)
-                                if btn.collidepoint(mx,my):
-                                    online_join_room(inv.get("code","")); break
-                                iy+=38
-                            ry=335
-                            for item in online_pending[:4]:
-                                acc=pygame.Rect(650,ry-13,90,30)
-                                dec=pygame.Rect(750,ry-13,90,30)
-                                if acc.collidepoint(mx,my):
-                                    online_accept_friend(item.get("username","")); break
-                                if dec.collidepoint(mx,my):
-                                    online_decline_friend(item.get("username","")); break
-                                ry+=38
+                            search_rect=pygame.Rect(60,235,300,42)
+                            search_btn=pygame.Rect(370,235,100,42)
+                            b1=pygame.Rect(60,525,180,45)
+                            b2=pygame.Rect(250,525,180,45)
+                            b3=pygame.Rect(440,525,240,45)
+                            room_rect=pygame.Rect(60,610,170,38)
+                            join_btn=pygame.Rect(240,610,130,38)
+                            if search_rect.collidepoint(mx,my):
+                                online_focus="search"
+                            elif search_btn.collidepoint(mx,my):
+                                online_search_players()
+                            elif b1.collidepoint(mx,my):
+                                online_create_room("1V1")
+                            elif b2.collidepoint(mx,my):
+                                online_create_room("2V2")
+                            elif b3.collidepoint(mx,my):
+                                online_create_room("RANKED_COOP")
+                            elif pygame.Rect(760,610,270,38).collidepoint(mx,my):
+                                game_state = 'admin'
+                                admin_focus = 'password'
+                                admin_password_input = ''
+                                admin_unlocked = False
+                                admin_players = []
+                                admin_message = ''
+                            elif room_rect.collidepoint(mx,my):
+                                online_focus="room_code"
+                            elif join_btn.collidepoint(mx,my):
+                                online_join_room()
+                            else:
+                                y=335
+                                for result in online_results[:4]:
+                                    req=pygame.Rect(315,y-12,150,32)
+                                    if req.collidepoint(mx,my):
+                                        online_send_friend_request(result.get("username","")); break
+                                    y+=42
+                                iy=245
+                                for inv in online_room_invites[:5]:
+                                    btn=pygame.Rect(790,iy-13,85,30)
+                                    if btn.collidepoint(mx,my):
+                                        online_join_room(inv.get("code","")); break
+                                    iy+=38
+                                ry=335
+                                for item in online_pending[:4]:
+                                    acc=pygame.Rect(650,ry-13,90,30)
+                                    dec=pygame.Rect(750,ry-13,90,30)
+                                    if acc.collidepoint(mx,my):
+                                        online_accept_friend(item.get("username","")); break
+                                    if dec.collidepoint(mx,my):
+                                        online_decline_friend(item.get("username","")); break
+                                    ry+=38
                 else:
                     user_rect = online_field_rect("username")
                     pass_rect = online_field_rect("password")
@@ -3800,6 +3963,20 @@ while running:
             # =================================================
             # ONLINE
             # =================================================
+
+            elif game_state == "profile":
+                if event.key == pygame.K_ESCAPE:
+                    game_state = "online"
+                elif event.key == pygame.K_LEFT:
+                    online_profile_avatar_edit = (online_profile_avatar_edit - 1) % 8
+                elif event.key == pygame.K_RIGHT:
+                    online_profile_avatar_edit = (online_profile_avatar_edit + 1) % 8
+                elif event.key == pygame.K_BACKSPACE:
+                    online_profile_bio_edit = online_profile_bio_edit[:-1]
+
+            elif game_state == "leaderboard":
+                if event.key == pygame.K_ESCAPE:
+                    game_state = "online"
 
             elif game_state == "online":
 
@@ -4610,6 +4787,14 @@ while running:
     elif game_state == "online":
 
         draw_online()
+
+    elif game_state == "profile":
+
+        draw_profile_screen()
+
+    elif game_state == "leaderboard":
+
+        draw_leaderboard_screen()
 
     # =====================================================
     # PVP MATCH
