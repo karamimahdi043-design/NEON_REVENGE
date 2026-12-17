@@ -985,11 +985,13 @@ class Player:
 
             return
 
+        skin_code = (feature_dashboard_data.get('equipped_skin', 'NEON') if 'feature_dashboard_data' in globals() else 'NEON')
+        skin_color = {'NEON': CYAN, 'VOLT': YELLOW, 'VOID': PURPLE, 'OVERLORD': PINK}.get(skin_code, CYAN)
         glow_circle(
             self.x,
             self.y,
             self.radius,
-            CYAN
+            skin_color
         )
 
         gx = (
@@ -2315,10 +2317,13 @@ def draw_lobby():
     # -----------------------------------------------------
     online_btn = pygame.Rect(55, 605, 225, 45)
     ranked_btn = pygame.Rect(300, 605, 225, 45)
+    features_btn = pygame.Rect(545, 605, 225, 45)
     pygame.draw.rect(screen, CYAN, online_btn, border_radius=9)
     pygame.draw.rect(screen, ORANGE, ranked_btn, border_radius=9)
+    pygame.draw.rect(screen, PURPLE, features_btn, border_radius=9)
     draw_text("O / ONLINE NETWORK", SMALL, DARK, online_btn.centerx, online_btn.centery, True)
     draw_text("R / RANKED CO-OP", SMALL, DARK, ranked_btn.centerx, ranked_btn.centery, True)
+    draw_text("F4 / FEATURE HUB", SMALL, WHITE, features_btn.centerx, features_btn.centery, True)
 
     # -----------------------------------------------------
     # MUSIC
@@ -2615,6 +2620,15 @@ admin_players = []
 admin_unlocked = False
 admin_focus = 'password'
 admin_refresh_timer = 0.0
+feature_dashboard_data = {}
+feature_shop_items = []
+feature_boss_data = {}
+feature_clans = []
+feature_message = ''
+feature_admin_stats = {}
+feature_clan_tag_input = ''
+feature_clan_join_mode = False
+admin_selected_player = ''
 
 
 def online_request(action, **payload):
@@ -2872,100 +2886,55 @@ def _apply_pvp_snapshot(result, code):
 
 
 def _pvp_ws_worker(code, token):
-    """Send movement updates independently from snapshot reception.
-
-    The old loop waited for one server reply after every packet. That made the
-    input rate depend directly on round-trip latency. A dedicated reader now
-    drains snapshots while this worker keeps publishing the newest input state.
-    """
     global pvp_ws_running, pvp_ws_status, pvp_ws_thread, pvp_ping_ms
     if websocket is None:
         pvp_ws_status = "MISSING websocket-client"
         pvp_ws_running = False
         return
-
     url = _pvp_ws_url()
     while online_token == token and online_room and online_room.get("code") == code:
         ws = None
-        reader_stop = threading.Event()
-        reader_thread = None
         try:
             pvp_ws_status = "CONNECTING"
-            ws = websocket.create_connection(
-                url, timeout=4, enable_multithread=True,
-                origin="https://neon-revenge.onrender.com"
-            )
+            ws = websocket.create_connection(url, timeout=4, enable_multithread=True,
+                                             origin="https://neon-revenge.onrender.com")
             ws.send(json.dumps({"action": "auth", "token": token}))
-            auth_result = json.loads(ws.recv())
+            auth_raw = ws.recv()
+            auth_result = json.loads(auth_raw)
             if not auth_result.get("ok"):
                 pvp_ws_status = "AUTH FAILED"
                 break
-
-            def receive_snapshots():
-                global pvp_ws_status
-                while not reader_stop.is_set():
-                    try:
-                        raw = ws.recv()
-                        if raw:
-                            snapshot = json.loads(raw)
-                            _apply_pvp_snapshot(snapshot, code)
-                    except websocket.WebSocketTimeoutException:
-                        continue
-                    except Exception as exc:
-                        if not reader_stop.is_set():
-                            pvp_ws_status = "RECONNECTING: " + str(exc)[:70]
-                        reader_stop.set()
-                        break
-
-            # The reader must be allowed to block; close() wakes it on exit.
-            ws.settimeout(None)
-            reader_thread = threading.Thread(
-                target=receive_snapshots, name="NeonSnapshotReader", daemon=True
-            )
-            reader_thread.start()
             pvp_ws_status = "CONNECTED"
-
             next_send = time.monotonic()
-            send_interval = 1.0 / 30.0
-            while (
-                not reader_stop.is_set()
-                and online_token == token
-                and online_room
-                and online_room.get("code") == code
-            ):
+            while online_token == token and online_room and online_room.get("code") == code:
                 now = time.monotonic()
                 if now < next_send:
-                    time.sleep(min(0.003, next_send - now))
+                    time.sleep(min(0.004, next_send-now))
                     continue
-
                 with pvp_ws_lock:
-                    payload = (
-                        dict(pvp_ws_payload)
-                        if pvp_ws_payload and pvp_ws_payload.get("code") == code
-                        else None
-                    )
-
-                if payload is not None:
-                    ws.send(json.dumps(payload, separators=(",", ":")))
-
-                next_send = max(next_send + send_interval, time.monotonic())
-
+                    payload = dict(pvp_ws_payload) if pvp_ws_payload and pvp_ws_payload.get("code") == code else None
+                if payload is None:
+                    time.sleep(0.01)
+                    next_send = time.monotonic() + (1.0/30.0)
+                    continue
+                sent_at = time.monotonic()
+                ws.send(json.dumps(payload, separators=(",", ":")))
+                raw = ws.recv()
+                pvp_ping_ms = int((time.monotonic() - sent_at) * 1000)
+                if raw:
+                    _apply_pvp_snapshot(json.loads(raw), code)
+                next_send = max(next_send + (1.0/30.0), time.monotonic())
         except Exception as exc:
             pvp_ws_status = "RECONNECTING: " + str(exc)[:90]
             time.sleep(1.0)
         finally:
-            reader_stop.set()
             try:
                 if ws:
                     ws.close()
             except Exception:
                 pass
-            if reader_thread and reader_thread.is_alive():
-                reader_thread.join(timeout=0.25)
-
         if pvp_ws_status == "AUTH FAILED":
             break
-
     pvp_ws_status = "DISCONNECTED"
     pvp_ws_running = False
     pvp_ws_thread = None
@@ -3010,11 +2979,13 @@ def admin_login():
         admin_message = result.get('message', 'Access denied.')
 
 def admin_load_players():
-    global admin_players, admin_message
+    global admin_players, admin_message, feature_admin_stats
     result = online_request('admin_players', token=online_token, admin_password=admin_password_input)
     if result.get('ok'):
         admin_players = result.get('players', [])
         admin_message = f'{len(admin_players)} players found.'
+        stats=online_request('admin_feature_stats',token=online_token,admin_password=admin_password_input)
+        feature_admin_stats=stats.get('stats',{}) if stats.get('ok') else {}
     else:
         admin_message = result.get('message', 'Could not load players.')
 
@@ -3031,7 +3002,7 @@ def admin_draw():
         b=pygame.Rect(WIDTH//2-100,295,200,48); pygame.draw.rect(screen,GREEN,b,border_radius=8); draw_text('UNLOCK',FONT,DARK,b.centerx,b.centery,True)
         draw_text(admin_message,SMALL,RED if 'denied' in admin_message.lower() or 'invalid' in admin_message.lower() else YELLOW,WIDTH//2,365,True)
     else:
-        headers=[('ID',45),('USERNAME',110),('STATUS',310),('RANK',420),('RP',600),('PLAY TIME',710)]
+        headers=[('ID',35),('USERNAME',85),('STATUS',250),('RANK',340),('RP',465),('PLAY TIME',545),('COINS',680),('XP',790),('SKIN',900)]
         for label,x in headers: draw_text(label,SMALL,CYAN,x,120)
         y=150
         for p in admin_players[:22]:
@@ -3044,7 +3015,14 @@ def admin_draw():
             draw_text(str(rp),SMALL,WHITE,600,y)
             sec=int(p.get('play_seconds',0) or 0); h=sec//3600; mm=(sec%3600)//60
             draw_text(f'{h}h {mm:02d}m',SMALL,WHITE,710,y)
+            draw_text(str(p.get('coins',0)),SMALL,YELLOW,680,y)
+            draw_text(str(p.get('xp',0)),SMALL,CYAN,790,y)
+            draw_text(str(p.get('equipped_skin','NEON'))[:12],SMALL,PINK,900,y)
             y+=23
+        if admin_selected_player:
+            draw_text('SELECTED: '+admin_selected_player+'  |  G: GRANT 100 COINS  |  B: RESET BOSS  |  S: ADVANCE SEASON',SMALL,ORANGE,WIDTH//2,625,True)
+        if feature_admin_stats:
+            draw_text(f"ECONOMY {feature_admin_stats.get('coins_in_circulation',0)} COINS  •  CLANS {feature_admin_stats.get('clans',0)}  •  COSMETICS {feature_admin_stats.get('cosmetics_owned',0)}",SMALL,PURPLE,WIDTH//2,600,True)
         b=pygame.Rect(850,650,150,40); pygame.draw.rect(screen,PURPLE,b,border_radius=7); draw_text('REFRESH',SMALL,WHITE,b.centerx,b.centery,True)
         draw_text(f'TOTAL PLAYERS: {len(admin_players)}',SMALL,YELLOW,45,660)
     draw_text('ESC = BACK',SMALL,WHITE,WIDTH-80,675,True)
@@ -3260,6 +3238,86 @@ def draw_leaderboard_screen():
     draw_text("BACK",SMALL,WHITE,back_btn.centerx,back_btn.centery,True)
 
 
+
+def feature_refresh():
+    global feature_dashboard_data, feature_shop_items, feature_boss_data, feature_clans, feature_message
+    if not online_token:
+        feature_message = 'Sign in to use online features.'
+        return
+    d=online_request('feature_dashboard',token=online_token)
+    if d.get('ok'):
+        feature_dashboard_data=d; feature_shop_items=d.get('shop',[])
+    else: feature_message=d.get('message','Could not load feature data.')
+    b=online_request('world_boss_state',token=online_token)
+    if b.get('ok'): feature_boss_data=b
+    c=online_request('clan_leaderboard',token=online_token)
+    if c.get('ok'): feature_clans=c.get('clans',[])
+
+def feature_action(action, **payload):
+    global feature_message
+    result=online_request(action,token=online_token,**payload)
+    feature_message=result.get('message','')
+    feature_refresh()
+    return result
+
+def draw_feature_hub():
+    screen.fill(DARK)
+    draw_text('NEON REVENGE // LIVE OPERATIONS', BIG, CYAN, WIDTH//2, 34, True)
+    draw_text('ECONOMY  •  SEASON  •  CLANS  •  WORLD BOSS', SMALL, PURPLE, WIDTH//2, 68, True)
+    d=feature_dashboard_data or {}
+    season=d.get('season',{})
+    pygame.draw.rect(screen,PANEL,(35,95,1030,65),border_radius=10)
+    pygame.draw.rect(screen,CYAN,(35,95,1030,65),2,border_radius=10)
+    draw_text(f"COINS: {d.get('coins',0)}",FONT,YELLOW,60,115)
+    draw_text(f"SKIN: {d.get('equipped_skin','NEON')}",SMALL,GREEN,300,120)
+    draw_text(f"{season.get('name','SEASON 1')}  •  TIER {season.get('level',0)}/10  •  XP {season.get('xp',0)}",SMALL,ORANGE,600,120)
+    # store
+    pygame.draw.rect(screen,PANEL,(35,180,500,215),border_radius=12); pygame.draw.rect(screen,PURPLE,(35,180,500,215),2,border_radius=12)
+    draw_text('01 // NEON STORE',FONT,PURPLE,55,195)
+    inv=set(d.get('inventory',[])); equipped=d.get('equipped_skin','NEON')
+    for i,item in enumerate(feature_shop_items[:4]):
+        y=230+i*38; code=item.get('code',''); owned=code=='NEON' or code in inv
+        draw_text(f"{item.get('name')}  [{item.get('rarity')}]",SMALL,WHITE,55,y)
+        draw_text('EQUIPPED' if code==equipped else ('OWNED' if owned else f"{item.get('price')} C"),SMALL,GREEN if owned else YELLOW,330,y)
+        pygame.draw.rect(screen,CYAN if owned else PINK,(420,y-9,95,27),border_radius=6)
+        draw_text('EQUIP' if owned else 'BUY',SMALL,DARK,467,y+4,True)
+    # missions / battlepass
+    pygame.draw.rect(screen,PANEL,(555,180,510,215),border_radius=12); pygame.draw.rect(screen,GREEN,(555,180,510,215),2,border_radius=12)
+    draw_text('02 // MISSIONS & ACHIEVEMENTS',FONT,GREEN,575,195)
+    missions=d.get('missions',[])
+    for i,m in enumerate(missions[:3]):
+        y=232+i*38
+        draw_text(f"{m['title']}  {m['progress']}/{m['target']}",SMALL,WHITE,575,y)
+        status='CLAIM' if m['complete'] and not m['claimed'] else ('DONE' if m['claimed'] else 'IN PROGRESS')
+        pygame.draw.rect(screen,GREEN if status=='CLAIM' else (65,75,90),(900,y-10,135,27),border_radius=6)
+        draw_text(status,SMALL,DARK if status=='CLAIM' else WHITE,967,y+3,True)
+    # world boss
+    pygame.draw.rect(screen,PANEL,(35,415,500,190),border_radius=12); pygame.draw.rect(screen,RED,(35,415,500,190),2,border_radius=12)
+    boss=feature_boss_data.get('boss',{})
+    draw_text('03 // GLOBAL WORLD BOSS',FONT,RED,55,432)
+    draw_text(boss.get('name','VOID COLOSSUS'),BIG,PINK,285,480,True)
+    hp=max(0,int(boss.get('hp',100000))); mx=max(1,int(boss.get('max_hp',100000)))
+    pygame.draw.rect(screen,(55,35,50),(60,515,450,18),border_radius=7); pygame.draw.rect(screen,RED,(60,515,int(450*hp/mx),18),border_radius=7)
+    draw_text(f"HP {hp:,} / {mx:,}  •  YOUR DAMAGE {feature_boss_data.get('my_damage',0)}",SMALL,WHITE,60,545)
+    draw_text('CLICK TO ATTACK  (+100 DAMAGE / 10 SEC)',SMALL,YELLOW,60,575)
+    # clan / season
+    pygame.draw.rect(screen,PANEL,(555,415,510,190),border_radius=12); pygame.draw.rect(screen,ORANGE,(555,415,510,190),2,border_radius=12)
+    draw_text('04 // CLAN WAR & SEASON PASS',FONT,ORANGE,575,432)
+    clan=d.get('clan')
+    draw_text((f"CLAN: {clan['name']} [{clan['tag']}] • {clan['role']}" if clan else 'NO CLAN  •  CREATE: PRESS C'),SMALL,WHITE,575,468)
+    draw_text('BATTLE PASS: each 500 Season XP unlocks a tier.',SMALL,CYAN,575,495)
+    draw_text('Press B to claim highest unlocked reward.',SMALL,YELLOW,575,520)
+    ach=d.get('achievements',[])
+    if ach:
+        a=next((x for x in ach if x.get('complete') and not x.get('claimed')),None)
+        draw_text(('A: CLAIM '+a['title'] if a else 'A: ACHIEVEMENTS CHECKED'),SMALL,GREEN if a else (130,140,155),575,540)
+    if feature_clan_join_mode: draw_text('ENTER CLAN TAG: '+feature_clan_tag_input,SMALL,YELLOW,820,468)
+    draw_text('TOP CLANS',SMALL,PURPLE,575,550)
+    for i,c in enumerate(feature_clans[:3]): draw_text(f"{i+1}. [{c['tag']}] {c['name']}  •  {c['score']} PTS",SMALL,WHITE,575,572+i*18)
+    draw_text(feature_message or '1-4: BUY/EQUIP SHOP ITEM  |  M: CLAIM MISSION  |  A: ACHIEVEMENT  |  B: BATTLE PASS  |  C: CREATE CLAN  |  V: JOIN CLAN  |  X: LEAVE CLAN  |  ESC: BACK',SMALL,YELLOW,WIDTH//2,640,True)
+    draw_text('WORLD BOSS: CLICK PANEL  •  CLAN CREATE/JOIN USES SIMPLE DEFAULTS',SMALL,(140,150,170),WIDTH//2,666,True)
+
+
 def draw_online():
     if online_room:
         draw_room_lobby()
@@ -3345,6 +3403,9 @@ def draw_online():
         draw_text("CREATE 1V1", SMALL, DARK, b1.centerx, b1.centery, True)
         draw_text("CREATE 2V2", SMALL, WHITE, b2.centerx, b2.centery, True)
         draw_text("RANKED CO-OP", SMALL, DARK, b3.centerx, b3.centery, True)
+        feature_btn=pygame.Rect(760,565,270,34)
+        pygame.draw.rect(screen,PURPLE,feature_btn,border_radius=7)
+        draw_text('FEATURE HUB / F4',SMALL,WHITE,feature_btn.centerx,feature_btn.centery,True)
         draw_text("JOIN BY CODE", SMALL, CYAN, 60, 590)
         room_rect = pygame.Rect(60, 610, 170, 38)
         join_btn = pygame.Rect(240, 610, 130, 38)
@@ -3411,7 +3472,9 @@ def draw_pvp_match():
             x, y = int(visual[0]), int(visual[1])
         team=pd.get('team',1)
         col=CYAN if team==1 else PINK
-        if name==online_username: col=WHITE
+        if name==online_username:
+            skin_code=feature_dashboard_data.get('equipped_skin','NEON')
+            col={'NEON':CYAN,'VOLT':YELLOW,'VOID':PURPLE,'OVERLORD':PINK}.get(skin_code,WHITE)
         pygame.draw.circle(screen,col,(x,y),20)
         pygame.draw.circle(screen,WHITE,(x,y),20,2)
         draw_text(name,SMALL,col,x,y-35,True)
@@ -3475,7 +3538,10 @@ def draw_ranked_coop():
     spawn_colors = [CYAN, PURPLE, GREEN, ORANGE]
     for n, pd in players.items():
         x, y = int(pd["x"]), int(pd["y"])
-        col = WHITE if n == online_username else spawn_colors[(int(pd.get("slot",1))-1) % len(spawn_colors)]
+        col = spawn_colors[(int(pd.get("slot",1))-1) % len(spawn_colors)]
+        if n == online_username:
+            skin_code=feature_dashboard_data.get('equipped_skin','NEON')
+            col={'NEON':CYAN,'VOLT':YELLOW,'VOID':PURPLE,'OVERLORD':PINK}.get(skin_code,WHITE)
         pygame.draw.circle(screen, col, (x, y), 20)
         pygame.draw.circle(screen, WHITE, (x, y), 20, 2)
         draw_text(n, SMALL, col, x, y-35, True)
@@ -3675,6 +3741,10 @@ while running:
 
     for event in pygame.event.get():
 
+        if event.type == pygame.TEXTINPUT and game_state == 'features' and feature_clan_join_mode:
+            if len(feature_clan_tag_input) < 5 and event.text.isalnum():
+                feature_clan_tag_input += event.text.upper()
+
         if event.type == pygame.TEXTINPUT and game_state == "admin":
             if admin_focus == 'password' and len(admin_password_input) < 40:
                 admin_password_input += event.text
@@ -3714,7 +3784,13 @@ while running:
                         continue
                 online_btn = pygame.Rect(55, 605, 225, 45)
                 ranked_btn = pygame.Rect(300, 605, 225, 45)
-                if online_btn.collidepoint(mx, my) or ranked_btn.collidepoint(mx, my):
+                features_btn = pygame.Rect(545, 605, 225, 45)
+                if features_btn.collidepoint(mx,my):
+                    if online_token:
+                        feature_refresh(); game_state='features'
+                    else:
+                        game_state='online'; online_focus='username'; online_load_pending()
+                elif online_btn.collidepoint(mx, my) or ranked_btn.collidepoint(mx, my):
                     game_state = "online"
                     online_focus = "username"
                     online_load_pending()
@@ -3728,6 +3804,24 @@ while running:
                     admin_login()
                 elif admin_unlocked and refresh_btn.collidepoint(mx,my):
                     admin_load_players()
+                elif admin_unlocked:
+                    for idx,pdata in enumerate(admin_players[:22]):
+                        if pygame.Rect(25,138+idx*23,1040,22).collidepoint(mx,my):
+                            admin_selected_player=pdata.get('username',''); admin_message='Selected '+admin_selected_player; break
+            elif game_state == 'features':
+                # Store buttons are bound to server catalog entries.
+                for i,item in enumerate(feature_shop_items[:4]):
+                    if pygame.Rect(420,221+i*38,95,27).collidepoint(mx,my):
+                        code=item.get('code','')
+                        if code in set(feature_dashboard_data.get('inventory',[])) or code=='NEON': feature_action('shop_equip',item_code=code)
+                        else: feature_action('shop_buy',item_code=code)
+                        break
+                else:
+                    for i,m in enumerate(feature_dashboard_data.get('missions',[])[:3]):
+                        if pygame.Rect(900,222+i*38,135,27).collidepoint(mx,my) and m.get('complete') and not m.get('claimed'):
+                            feature_action('mission_claim',code=m['code']); break
+                    else:
+                        if pygame.Rect(35,415,500,190).collidepoint(mx,my): feature_action('world_boss_attack')
             elif game_state == "profile":
                 save_btn=pygame.Rect(WIDTH//2+190,590,150,42)
                 back_btn=pygame.Rect(WIDTH//2-340,590,150,42)
@@ -3793,6 +3887,8 @@ while running:
                                 online_create_room("2V2")
                             elif b3.collidepoint(mx,my):
                                 online_create_room("RANKED_COOP")
+                            elif pygame.Rect(760,565,270,38).collidepoint(mx,my):
+                                feature_refresh(); game_state='features'
                             elif pygame.Rect(760,610,270,38).collidepoint(mx,my):
                                 game_state = 'admin'
                                 admin_focus = 'password'
@@ -3926,10 +4022,32 @@ while running:
                 touch_dash = False
 
         if event.type == pygame.KEYDOWN:
-            # F10 opens the private developer panel from the lobby/online screens.
-            if event.key == pygame.K_F10 and game_state in ("lobby", "online"):
-                game_state = "admin"
-                admin_focus = "password"
+            if game_state == 'features':
+                if event.key == pygame.K_ESCAPE: game_state='lobby'
+                elif event.key == pygame.K_1 and feature_shop_items: feature_action('shop_buy' if feature_shop_items[0]['code'] not in feature_dashboard_data.get('inventory',[]) else 'shop_equip',item_code=feature_shop_items[0]['code'])
+                elif event.key == pygame.K_2 and len(feature_shop_items)>1: feature_action('shop_buy' if feature_shop_items[1]['code'] not in feature_dashboard_data.get('inventory',[]) else 'shop_equip',item_code=feature_shop_items[1]['code'])
+                elif event.key == pygame.K_3 and len(feature_shop_items)>2: feature_action('shop_buy' if feature_shop_items[2]['code'] not in feature_dashboard_data.get('inventory',[]) else 'shop_equip',item_code=feature_shop_items[2]['code'])
+                elif event.key == pygame.K_4 and len(feature_shop_items)>3: feature_action('shop_buy' if feature_shop_items[3]['code'] not in feature_dashboard_data.get('inventory',[]) else 'shop_equip',item_code=feature_shop_items[3]['code'])
+                elif event.key == pygame.K_m:
+                    m=next((x for x in feature_dashboard_data.get('missions',[]) if x.get('complete') and not x.get('claimed')),None)
+                    if m: feature_action('mission_claim',code=m['code'])
+                elif event.key == pygame.K_a:
+                    a=next((x for x in feature_dashboard_data.get('achievements',[]) if x.get('complete') and not x.get('claimed')),None)
+                    if a: feature_action('achievement_claim',code=a['code'])
+                elif event.key == pygame.K_b:
+                    lvl=int(feature_dashboard_data.get('season',{}).get('level',0))
+                    if lvl: feature_action('battlepass_claim',level=lvl)
+                elif event.key == pygame.K_c:
+                    tag=(online_username[:5] or 'NEON').upper(); feature_action('clan_create',name=(online_username+' Squad')[:24],tag=tag)
+                elif event.key == pygame.K_v:
+                    feature_clan_join_mode=True; feature_clan_tag_input=''; feature_message='Type clan tag and press ENTER.'
+                elif event.key == pygame.K_x:
+                    feature_action('clan_leave')
+                elif feature_clan_join_mode and event.key == pygame.K_BACKSPACE:
+                    feature_clan_tag_input=feature_clan_tag_input[:-1]
+                elif feature_clan_join_mode and event.key == pygame.K_RETURN:
+                    if feature_clan_tag_input: feature_action('clan_join',tag=feature_clan_tag_input)
+                    feature_clan_join_mode=False; feature_clan_tag_input=''
                 continue
 
             if game_state == 'admin':
@@ -3939,6 +4057,15 @@ while running:
                     admin_password_input = admin_password_input[:-1]
                 elif event.key == pygame.K_RETURN and not admin_unlocked:
                     admin_login()
+                elif admin_unlocked and event.key == pygame.K_g and admin_selected_player:
+                    result=online_request('admin_feature_grant',token=online_token,admin_password=admin_password_input,username=admin_selected_player,amount=100)
+                    admin_message=result.get('message',''); admin_load_players()
+                elif admin_unlocked and event.key == pygame.K_b:
+                    result=online_request('admin_boss_reset',token=online_token,admin_password=admin_password_input)
+                    admin_message=result.get('message',''); admin_load_players()
+                elif admin_unlocked and event.key == pygame.K_s:
+                    result=online_request('admin_advance_season',token=online_token,admin_password=admin_password_input)
+                    admin_message=result.get('message',''); admin_load_players()
                 continue
 
             # -------------------------------------------------
@@ -3991,6 +4118,13 @@ while running:
 
                     start_boss()
 
+                elif event.key == pygame.K_F10:
+                    game_state='admin'; admin_focus='password'; admin_password_input=''; admin_unlocked=False; admin_players=[]; admin_message=''
+
+                elif event.key == pygame.K_F4:
+                    if online_token: feature_refresh(); game_state='features'
+                    else: game_state='online'; online_focus='username'; online_load_pending()
+
                 elif event.key == pygame.K_o:
 
                     game_state = "online"
@@ -4028,6 +4162,12 @@ while running:
             elif game_state == "leaderboard":
                 if event.key == pygame.K_ESCAPE:
                     game_state = "online"
+
+            elif game_state == 'online' and event.key == pygame.K_F10:
+                game_state='admin'; admin_focus='password'; admin_password_input=''; admin_unlocked=False; admin_players=[]; admin_message=''
+
+            elif game_state == 'online' and event.key == pygame.K_F4:
+                if online_token: feature_refresh(); game_state='features'
 
             elif game_state == "online":
 
@@ -4839,6 +4979,14 @@ while running:
 
         draw_online()
 
+    elif game_state == 'features':
+
+        draw_feature_hub()
+
+    elif game_state == 'admin':
+
+        admin_draw()
+
     elif game_state == "profile":
 
         draw_profile_screen()
@@ -4846,10 +4994,6 @@ while running:
     elif game_state == "leaderboard":
 
         draw_leaderboard_screen()
-
-    elif game_state == "admin":
-
-        admin_draw()
 
     # =====================================================
     # PVP MATCH
