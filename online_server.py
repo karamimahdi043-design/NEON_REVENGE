@@ -9,7 +9,7 @@ import sqlite3
 import threading
 import time
 
-DB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'neon_online.db')
+DB_FILE = os.environ.get('NEON_DB_PATH', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'neon_online.db'))
 TOKEN_TTL = 24 * 60 * 60
 ADMIN_PASSWORD = os.environ.get('NEON_ADMIN_PASSWORD', 'CHANGE_THIS_ADMIN_PASSWORD_BEFORE_DEPLOY')
 
@@ -81,6 +81,15 @@ def init_db():
             FOREIGN KEY(user_id) REFERENCES users(id),
             FOREIGN KEY(friend_id) REFERENCES users(id)
         );
+        CREATE TABLE IF NOT EXISTS match_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, mode TEXT NOT NULL,
+            result TEXT NOT NULL, xp_earned INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL,
+            FOREIGN KEY(user_id) REFERENCES users(id)
+        );
+        CREATE TABLE IF NOT EXISTS daily_claims (
+            user_id INTEGER NOT NULL, day_key INTEGER NOT NULL, reward INTEGER NOT NULL,
+            PRIMARY KEY(user_id, day_key), FOREIGN KEY(user_id) REFERENCES users(id)
+        );
         ''')
         conn.commit()
         # Lightweight migration for existing V1-V8 databases.
@@ -96,6 +105,18 @@ def init_db():
             conn.commit()
         except sqlite3.OperationalError:
             pass
+        migrations = {
+            'avatar': "INTEGER NOT NULL DEFAULT 0", 'bio': "TEXT NOT NULL DEFAULT ''",
+            'xp': "INTEGER NOT NULL DEFAULT 0", 'wins': "INTEGER NOT NULL DEFAULT 0",
+            'losses': "INTEGER NOT NULL DEFAULT 0", 'kills': "INTEGER NOT NULL DEFAULT 0",
+            'deaths': "INTEGER NOT NULL DEFAULT 0"
+        }
+        for col, definition in migrations.items():
+            try:
+                conn.execute(f'ALTER TABLE users ADD COLUMN {col} {definition}')
+                conn.commit()
+            except sqlite3.OperationalError:
+                pass
         conn.close()
 
 
@@ -213,6 +234,90 @@ def handle(req, authenticated_user=None):
 
     if action == 'resume':
         return response(True, 'Session resumed.', username=user['username'], rank_points=int(user['rank_points']) if 'rank_points' in user.keys() else 0)
+
+    if action == 'profile_get':
+        with DB_LOCK:
+            conn = db()
+            row = conn.execute('''SELECT username, avatar, bio, xp, wins, losses, kills, deaths,
+                                  rank_points, play_seconds, created_at FROM users WHERE id=?''', (user['id'],)).fetchone()
+            recent = conn.execute('''SELECT mode, result, xp_earned, created_at FROM match_history
+                                     WHERE user_id=? ORDER BY id DESC LIMIT 8''', (user['id'],)).fetchall()
+            conn.close()
+        if not row:
+            return response(False, 'Profile not found.')
+        xp = int(row['xp'] or 0)
+        level = 1 + xp // 500
+        return response(True, profile={
+            'username': row['username'], 'avatar': int(row['avatar'] or 0), 'bio': row['bio'] or '',
+            'xp': xp, 'level': level, 'level_progress': xp % 500,
+            'wins': int(row['wins'] or 0), 'losses': int(row['losses'] or 0),
+            'kills': int(row['kills'] or 0), 'deaths': int(row['deaths'] or 0),
+            'rank_points': int(row['rank_points'] or 0),
+            'play_seconds': int(row['play_seconds'] or 0), 'created_at': float(row['created_at'] or 0)
+        }, history=[{'mode': r['mode'], 'result': r['result'], 'xp_earned': int(r['xp_earned']), 'created_at': float(r['created_at'])} for r in recent])
+
+    if action == 'profile_update':
+        try:
+            avatar = int(req.get('avatar', 0))
+        except (TypeError, ValueError):
+            return response(False, 'Invalid avatar.')
+        if avatar < 0 or avatar > 7:
+            return response(False, 'Avatar must be between 0 and 7.')
+        bio = re.sub(r'[\r\n\t]+', ' ', str(req.get('bio') or '')).strip()[:80]
+        with DB_LOCK:
+            conn = db()
+            conn.execute('UPDATE users SET avatar=?, bio=? WHERE id=?', (avatar, bio, user['id']))
+            conn.commit()
+            conn.close()
+        return response(True, 'Profile saved.', avatar=avatar, bio=bio)
+
+    if action == 'daily_mission':
+        now = time.time()
+        day_key = int(now // 86400)
+        day_start = day_key * 86400
+        with DB_LOCK:
+            conn = db()
+            row = conn.execute('SELECT COUNT(*) AS n FROM match_history WHERE user_id=? AND created_at>=?',
+                               (user['id'], day_start)).fetchone()
+            claim = conn.execute('SELECT reward FROM daily_claims WHERE user_id=? AND day_key=?',
+                                 (user['id'], day_key)).fetchone()
+            conn.close()
+        matches_today = int(row['n'] or 0)
+        return response(True, mission={'title':'DAILY DEPLOYMENT', 'description':'Complete one online match',
+            'progress':min(matches_today,1), 'target':1, 'reward':80,
+            'complete':matches_today >= 1, 'claimed':claim is not None})
+
+    if action == 'daily_claim':
+        now = time.time()
+        day_key = int(now // 86400)
+        day_start = day_key * 86400
+        with DB_LOCK:
+            conn = db()
+            row = conn.execute('SELECT COUNT(*) AS n FROM match_history WHERE user_id=? AND created_at>=?',
+                               (user['id'], day_start)).fetchone()
+            if int(row['n'] or 0) < 1:
+                conn.close()
+                return response(False, 'Complete one online match first.')
+            try:
+                conn.execute('INSERT INTO daily_claims(user_id,day_key,reward) VALUES(?,?,80)', (user['id'], day_key))
+                conn.execute('UPDATE users SET xp=xp+80 WHERE id=?', (user['id'],))
+                conn.commit()
+            except sqlite3.IntegrityError:
+                conn.close()
+                return response(False, 'Daily reward already claimed.')
+            conn.close()
+        return response(True, 'Daily reward claimed: +80 XP.', reward=80)
+
+    if action == 'leaderboard':
+        with DB_LOCK:
+            conn = db()
+            rows = conn.execute('''SELECT username, avatar, xp, wins, losses, kills, rank_points
+                                   FROM users ORDER BY rank_points DESC, xp DESC LIMIT 20''').fetchall()
+            conn.close()
+        return response(True, players=[{'username': r['username'], 'avatar': int(r['avatar'] or 0),
+            'level': 1 + int(r['xp'] or 0)//500, 'wins': int(r['wins'] or 0),
+            'losses': int(r['losses'] or 0), 'kills': int(r['kills'] or 0),
+            'rank_points': int(r['rank_points'] or 0)} for r in rows])
 
     if action == 'search':
         query = (req.get('query') or '').strip()
@@ -345,11 +450,12 @@ def handle(req, authenticated_user=None):
                 'boss_max_hp': COOP_BOSSES[0][1] if mode == 'RANKED_COOP' else None,
                 'rank_score': 0,
                 'coop_result': None,
+                'stats_recorded': False,
             }
             ROOMS[code]['players'][user['username']] = {
                 'x': 250.0, 'y': 300.0, 'hp': 100, 'angle': 0.0,
                 'last': time.time(), 'cooldown': 0.0, 'slot': 1, 'team': 1,
-                'stats_ready': False, 'max_hp': 100, 'damage': 18, 'fire_delay': 8, 'crit': 0.0, 'multishot': 0, 'speed': 5.2
+                'stats_ready': False, 'max_hp': 100, 'damage': 18, 'fire_delay': 8, 'crit': 0.0, 'multishot': 0, 'speed': 5.2, 'kills': 0, 'deaths': 0
             }
         return response(True, code=code, status='waiting', mode=mode, max_players=max_players, min_players=min_players)
 
@@ -421,7 +527,7 @@ def handle(req, authenticated_user=None):
             room['players'][user['username']] = {
                 'x': float(spawn[0]), 'y': float(spawn[1]), 'hp': 100, 'angle': angle,
                 'last': time.time(), 'cooldown': 0.0, 'slot': slot, 'team': team,
-                    'stats_ready': False, 'max_hp': 100, 'damage': 18, 'fire_delay': 8, 'crit': 0.0, 'multishot': 0, 'speed': 5.2
+                    'stats_ready': False, 'max_hp': 100, 'damage': 18, 'fire_delay': 8, 'crit': 0.0, 'multishot': 0, 'speed': 5.2, 'kills': 0, 'deaths': 0
             }
             ROOM_INVITES.get(user['username'], [])[:] = [i for i in ROOM_INVITES.get(user['username'], []) if i.get('code') != code]
         return response(True, code=code, status='waiting', mode=room['mode'], max_players=room['max_players'])
@@ -448,6 +554,7 @@ def handle(req, authenticated_user=None):
             room['boss_max_hp'] = COOP_BOSSES[0][1] if room['mode'] == 'RANKED_COOP' else None
             room['rank_score'] = 0
             room['coop_result'] = None
+            room['stats_recorded'] = False
             room['boss_last_attack'] = 0
             room['boss_x'] = ROOM_WIDTH / 2
             room['boss_y'] = 130.0
@@ -661,6 +768,22 @@ def handle(req, authenticated_user=None):
                     room['status'] = 'finished'
                     room['coop_result'] = 'DEFEAT'
 
+                if room['status'] == 'finished' and not room.get('stats_recorded'):
+                    room['stats_recorded'] = True
+                    won = room.get('coop_result') == 'VICTORY'
+                    earned = 250 + min(500, int(room.get('rank_score', 0) // 20)) if won else 40
+                    with DB_LOCK:
+                        conn = db()
+                        for pname in room['players']:
+                            conn.execute('''UPDATE users SET wins=wins+?, losses=losses+?, xp=xp+?, rank_points=rank_points+?
+                                            WHERE username=? COLLATE NOCASE''',
+                                         (int(won), int(not won), earned, 0, pname))
+                            uidrow = conn.execute('SELECT id FROM users WHERE username=? COLLATE NOCASE', (pname,)).fetchone()
+                            if uidrow:
+                                conn.execute('INSERT INTO match_history(user_id,mode,result,xp_earned,created_at) VALUES(?,?,?,?,?)',
+                                             (uidrow['id'], 'RANKED_COOP', 'VICTORY' if won else 'DEFEAT', earned, now))
+                        conn.commit(); conn.close()
+
                 players = {name: {k: pdata[k] for k in ('x','y','hp','angle','slot','team')} for name,pdata in room['players'].items()}
                 return response(True, status=room['status'], mode=room['mode'], max_players=room['max_players'], min_players=room.get('min_players',1), winner_team=None, players=players, bullets=room['bullets'], enemy_bullets=room['enemy_bullets'], boss_index=room['boss_index'], boss_hp=room['boss_hp'], boss_max_hp=room['boss_max_hp'], boss_x=room['boss_x'], boss_y=room['boss_y'], boss_radius=COOP_BOSSES[min(room['boss_index'], len(COOP_BOSSES)-1)][3], rank_score=room['rank_score'], coop_result=room['coop_result'])
             dt = min(0.08, max(0.0, now - room['last_tick']))
@@ -687,7 +810,13 @@ def handle(req, authenticated_user=None):
                     if target_name == b['owner'] or target['team'] == b['team'] or target['hp'] <= 0:
                         continue
                     if math.hypot(b['x']-target['x'], b['y']-target['y']) <= PLAYER_RADIUS + 5:
+                        old_hp = target['hp']
                         target['hp'] = max(0, target['hp'] - BULLET_DAMAGE)
+                        if old_hp > 0 and target['hp'] <= 0:
+                            killer = room['players'].get(b.get('owner'))
+                            if killer is not None:
+                                killer['kills'] = int(killer.get('kills', 0)) + 1
+                            target['deaths'] = int(target.get('deaths', 0)) + 1
                         room['bullets'].remove(b)
                         hit = True
                         break
@@ -702,6 +831,21 @@ def handle(req, authenticated_user=None):
             if alive[1] == 0 or alive[2] == 0:
                 room['winner_team'] = 1 if alive[1] > 0 else 2
                 room['status'] = 'finished'
+            if room['status'] == 'finished' and not room.get('stats_recorded'):
+                room['stats_recorded'] = True
+                with DB_LOCK:
+                    conn = db()
+                    for pname, pdata in room['players'].items():
+                        won = int(pdata.get('team') == room['winner_team'])
+                        earned = 120 if won else 35
+                        conn.execute('''UPDATE users SET wins=wins+?, losses=losses+?, kills=kills+?, deaths=deaths+?,
+                                        xp=xp+?, rank_points=rank_points+? WHERE username=? COLLATE NOCASE''',
+                                     (won, 1-won, int(pdata.get('kills',0)), int(pdata.get('deaths',0)), earned, 20 if won else 0, pname))
+                        uidrow = conn.execute('SELECT id FROM users WHERE username=? COLLATE NOCASE', (pname,)).fetchone()
+                        if uidrow:
+                            conn.execute('INSERT INTO match_history(user_id,mode,result,xp_earned,created_at) VALUES(?,?,?,?,?)',
+                                         (uidrow['id'], room['mode'], 'VICTORY' if won else 'DEFEAT', earned, now))
+                    conn.commit(); conn.close()
             players = {name: {k: pdata[k] for k in ('x','y','hp','angle','slot','team')} for name,pdata in room['players'].items()}
             return response(True, status=room['status'], mode=room['mode'], max_players=room['max_players'], winner_team=room['winner_team'], players=players, bullets=room['bullets'])
 
@@ -726,6 +870,7 @@ def handle(req, authenticated_user=None):
             room['boss_max_hp'] = COOP_BOSSES[0][1] if room['mode'] == 'RANKED_COOP' else None
             room['rank_score'] = 0
             room['coop_result'] = None
+            room['stats_recorded'] = False
             room['boss_last_attack'] = 0
             room['boss_x'] = ROOM_WIDTH / 2
             room['boss_y'] = 130.0
