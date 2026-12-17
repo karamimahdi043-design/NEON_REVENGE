@@ -17,6 +17,7 @@ DB_LOCK = threading.Lock()
 ROOM_LOCK = threading.Lock()
 ROOMS = {}
 ROOM_INVITES = {}
+PLAY_SAVE_TIMES = {}
 
 ROOM_WIDTH = 1100
 ROOM_HEIGHT = 700
@@ -132,7 +133,7 @@ def response(ok, message='', **extra):
     return out
 
 
-def handle(req):
+def handle(req, authenticated_user=None):
     action = req.get('action')
 
     if action == 'register':
@@ -182,7 +183,7 @@ def handle(req):
             conn.close()
         return response(True, 'Login successful.', username=row['username'], token=token)
 
-    user = get_user_by_token(req.get('token'))
+    user = authenticated_user or get_user_by_token(req.get('token'))
     if not user:
         return response(False, 'Please log in first.')
 
@@ -494,14 +495,19 @@ def handle(req):
                 players = {name: {k: pdata[k] for k in ('x','y','hp','angle','slot','team')} for name,pdata in room['players'].items()}
                 return response(True, status=room['status'], mode=room['mode'], max_players=room['max_players'], players=players, bullets=room['bullets'], enemy_bullets=room.get('enemy_bullets', []), winner_team=room['winner_team'], boss_index=room.get('boss_index',0), boss_hp=room.get('boss_hp'), boss_max_hp=room.get('boss_max_hp'), rank_score=room.get('rank_score',0), coop_result=room.get('coop_result'), boss_x=room.get('boss_x', ROOM_WIDTH/2), boss_y=room.get('boss_y', 130.0))
             now = time.time()
-            # Count active match time only; do not count idle login/lobby time.
-            with DB_LOCK:
-                ctime = db()
-                prow = ctime.execute('SELECT play_last FROM users WHERE id=?', (user['id'],)).fetchone()
-                prev_play = float(prow['play_last'] or 0) if prow else 0.0
-                delta_play = max(0.0, min(now - prev_play, 5.0)) if prev_play else 0.0
-                ctime.execute('UPDATE users SET play_seconds=play_seconds+?, play_last=? WHERE id=?', (delta_play, now, user['id']))
-                ctime.commit(); ctime.close()
+            # Persist playtime at most once every 10 seconds, not on every
+            # realtime packet. This keeps SQLite out of the hot match loop.
+            last_saved = PLAY_SAVE_TIMES.get(user['id'], 0.0)
+            if now - last_saved >= 10.0:
+                with DB_LOCK:
+                    ctime = db()
+                    prow = ctime.execute('SELECT play_last FROM users WHERE id=?', (user['id'],)).fetchone()
+                    prev_play = float(prow['play_last'] or 0) if prow else 0.0
+                    delta_play = max(0.0, min(now - prev_play, 15.0)) if prev_play else 0.0
+                    ctime.execute('UPDATE users SET play_seconds=play_seconds+?, play_last=? WHERE id=?', (delta_play, now, user['id']))
+                    ctime.commit()
+                    ctime.close()
+                PLAY_SAVE_TIMES[user['id']] = now
 
             # Ranked co-op: server-authoritative boss combat.
             if room['mode'] == 'RANKED_COOP':
@@ -824,3 +830,54 @@ async def api_action(request: Request):
         # Keep implementation details out of public responses.
         print("API request error:", repr(exc))
         return JSONResponse({"ok": False, "message": "Server error."}, status_code=500)
+
+
+# Persistent low-latency match transport. Authentication is checked once per
+# connection; match packets then reuse the authenticated user record.
+from fastapi import WebSocket, WebSocketDisconnect
+from starlette.concurrency import run_in_threadpool
+
+@app.websocket("/ws/match")
+async def websocket_match(websocket: WebSocket):
+    await websocket.accept()
+    user = None
+    token = ""
+    try:
+        auth_msg = await websocket.receive_json()
+        if not isinstance(auth_msg, dict) or auth_msg.get("action") != "auth":
+            await websocket.send_json(response(False, "Authentication required."))
+            await websocket.close(code=1008)
+            return
+        token = str(auth_msg.get("token") or "")
+        user = await run_in_threadpool(get_user_by_token, token)
+        if not user:
+            await websocket.send_json(response(False, "Please log in first."))
+            await websocket.close(code=1008)
+            return
+        await websocket.send_json(response(True, "Connected.", authenticated=True))
+        last_auth_refresh = time.monotonic()
+        while True:
+            payload = await websocket.receive_json()
+            if not isinstance(payload, dict) or payload.get("action") != "match_update":
+                await websocket.send_json(response(False, "Unsupported realtime action."))
+                continue
+            # Refresh session activity infrequently rather than querying SQLite
+            # for every position/shooting update.
+            if time.monotonic() - last_auth_refresh >= 60.0:
+                refreshed = await run_in_threadpool(get_user_by_token, token)
+                if not refreshed:
+                    await websocket.send_json(response(False, "Session expired."))
+                    await websocket.close(code=1008)
+                    return
+                user = refreshed
+                last_auth_refresh = time.monotonic()
+            result = await run_in_threadpool(handle, payload, user)
+            await websocket.send_json(result)
+    except WebSocketDisconnect:
+        return
+    except Exception as exc:
+        print("WebSocket match error:", repr(exc))
+        try:
+            await websocket.close(code=1011)
+        except Exception:
+            pass
