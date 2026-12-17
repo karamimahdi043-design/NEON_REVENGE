@@ -9,6 +9,11 @@ import hashlib
 import secrets
 import time
 import threading
+import sys
+try:
+    import websocket  # provided by websocket-client
+except ImportError:
+    websocket = None
 
 pygame.init()
 
@@ -49,7 +54,7 @@ PANEL = (12, 17, 35)
 SAVE_FILE = "neon_revenge_save.json"
 
 # Music folder next to the game
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE_DIR = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
 MUSIC_FOLDER = os.path.join(BASE_DIR, "Music")
 SUPPORTED_MUSIC = (".mp3", ".ogg", ".wav")
 
@@ -2559,8 +2564,8 @@ def draw_settings():
 # =========================================================
 # The game talks to the Render HTTP API.
 # Set NEON_SERVER_URL to https://YOUR-SERVICE.onrender.com/api for online play.
-NEON_SERVER_URL = os.environ.get("NEON_SERVER_URL", "http://127.0.0.1:8000/api")
-ONLINE_SESSION_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "online_session.json")
+NEON_SERVER_URL = os.environ.get("NEON_SERVER_URL", "https://neon-revenge.onrender.com/api")
+ONLINE_SESSION_FILE = os.path.join(BASE_DIR, "online_session.json")
 
 online_username = ""
 online_token = ""
@@ -2588,6 +2593,14 @@ pvp_last_send = 0.0
 pvp_message = ""
 online_match_busy = False
 pvp_winner = None
+# Persistent match connection: one WebSocket per player, instead of a new
+# HTTPS request/thread for every movement update.
+pvp_ws_thread = None
+pvp_ws_running = False
+pvp_ws_payload = None
+pvp_ws_lock = threading.Lock()
+pvp_ws_status = "DISCONNECTED"
+pvp_ws_code = ""
 admin_password_input = ''
 admin_message = ''
 admin_players = []
@@ -2631,7 +2644,7 @@ def start_online_poll_thread():
     def poll_loop():
         global online_pending, online_friends, online_room, online_room_invites, online_rank_points
         while True:
-            time.sleep(0.20)
+            time.sleep(1.5)
             if not online_token:
                 continue
             try:
@@ -2645,7 +2658,8 @@ def start_online_poll_thread():
                 result = online_request("room_invites", token=online_token)
                 if result.get("ok"):
                     online_room_invites = result.get("invites", [])
-                if online_room:
+                # During a match, the WebSocket is the live source of room state.
+                if online_room and online_room.get("status") != "playing":
                     result = online_request("room_state", token=online_token, code=online_room.get("code", ""))
                     if result.get("ok"):
                         online_room.update(result)
@@ -2814,51 +2828,121 @@ def update_pvp_local():
     pvp_angle = angle_to(pvp_x, pvp_y, mx, my)
 
 
+def _pvp_ws_url():
+    base = NEON_SERVER_URL.rstrip("/")
+    if base.endswith("/api"):
+        base = base[:-4]
+    if base.startswith("https://"):
+        base = "wss://" + base[len("https://"):]
+    elif base.startswith("http://"):
+        base = "ws://" + base[len("http://"):]
+    return base + "/ws/match"
+
+
+def _apply_pvp_snapshot(result, code):
+    global online_room, pvp_hp, pvp_winner, pvp_message
+    if not isinstance(result, dict):
+        return
+    if result.get("room_closed"):
+        if online_room and online_room.get("code") == code:
+            online_room = None
+            pvp_message = "Room closed."
+        return
+    if not result.get("ok"):
+        return
+    if online_room and online_room.get("code") == code:
+        online_room.update(result)
+        me = result.get("players", {}).get(online_username)
+        if me:
+            pvp_hp = me.get("hp", pvp_hp)
+        pvp_winner = result.get("winner", result.get("winner_team"))
+        if result.get("status") == "finished":
+            if result.get("mode") == "RANKED_COOP":
+                pvp_message = result.get("coop_result", "MATCH FINISHED")
+            else:
+                pvp_message = "MATCH FINISHED"
+
+
+def _pvp_ws_worker(code, token):
+    global pvp_ws_running, pvp_ws_status, pvp_ws_thread
+    if websocket is None:
+        pvp_ws_status = "MISSING websocket-client"
+        pvp_ws_running = False
+        return
+    url = _pvp_ws_url()
+    while online_token == token and online_room and online_room.get("code") == code:
+        ws = None
+        try:
+            pvp_ws_status = "CONNECTING"
+            ws = websocket.create_connection(url, timeout=4, enable_multithread=True,
+                                             origin="https://neon-revenge.onrender.com")
+            ws.send(json.dumps({"action": "auth", "token": token}))
+            auth_raw = ws.recv()
+            auth_result = json.loads(auth_raw)
+            if not auth_result.get("ok"):
+                pvp_ws_status = "AUTH FAILED"
+                break
+            pvp_ws_status = "CONNECTED"
+            next_send = time.monotonic()
+            while online_token == token and online_room and online_room.get("code") == code:
+                now = time.monotonic()
+                if now < next_send:
+                    time.sleep(min(0.004, next_send-now))
+                    continue
+                with pvp_ws_lock:
+                    payload = dict(pvp_ws_payload) if pvp_ws_payload and pvp_ws_payload.get("code") == code else None
+                if payload is None:
+                    time.sleep(0.01)
+                    next_send = time.monotonic() + (1.0/30.0)
+                    continue
+                ws.send(json.dumps(payload, separators=(",", ":")))
+                raw = ws.recv()
+                if raw:
+                    _apply_pvp_snapshot(json.loads(raw), code)
+                next_send = max(next_send + (1.0/30.0), time.monotonic())
+        except Exception as exc:
+            pvp_ws_status = "RECONNECTING: " + str(exc)[:90]
+            time.sleep(1.0)
+        finally:
+            try:
+                if ws:
+                    ws.close()
+            except Exception:
+                pass
+        if pvp_ws_status == "AUTH FAILED":
+            break
+    pvp_ws_status = "DISCONNECTED"
+    pvp_ws_running = False
+    pvp_ws_thread = None
+
+
 def online_match_tick():
-    global online_room, pvp_hp, pvp_winner, pvp_message, pvp_last_send, online_match_busy
+    global pvp_last_send, pvp_ws_thread, pvp_ws_running, pvp_ws_payload, pvp_ws_code, pvp_ws_status
     if not online_room or not online_token:
         return
-    now = time.time()
-    # Never block the Pygame/render thread on a network round trip.
-    if online_match_busy or now - pvp_last_send < 0.035:
+    if websocket is None:
+        pvp_ws_status = "Install websocket-client"
         return
-    online_match_busy = True
-    pvp_last_send = now
+    code = online_room.get("code", "")
     shoot = pygame.mouse.get_pressed()[0] or pygame.key.get_pressed()[pygame.K_SPACE]
     rs = ranked_stats() if online_room.get("mode") == "RANKED_COOP" else {
         "max_hp": player.max_hp, "damage": player.damage,
         "fire_delay": player.fire_delay, "crit": player.crit,
         "multishot": player.multishot, "speed": player.speed,
     }
-    payload = dict(token=online_token, code=online_room.get("code", ""),
+    payload = dict(action="match_update", token=online_token, code=code,
                    x=pvp_x, y=pvp_y, angle=pvp_angle, shoot=bool(shoot),
                    max_hp=rs["max_hp"], damage=rs["damage"],
                    fire_delay=rs["fire_delay"], crit=rs["crit"],
                    multishot=rs["multishot"], speed=rs["speed"])
-
-    def worker():
-        global online_room, pvp_hp, pvp_winner, pvp_message, online_match_busy
-        try:
-            result = online_request("match_update", **payload)
-            if result.get("ok"):
-                # The main thread keeps rendering local movement while this arrives.
-                if online_room and online_room.get("code") == payload["code"]:
-                    online_room.update(result)
-                me = result.get("players", {}).get(online_username)
-                if me:
-                    pvp_hp = me.get("hp", pvp_hp)
-                pvp_winner = result.get("winner")
-                if result.get("status") == "finished":
-                    pvp_message = "YOU WIN!" if pvp_winner == online_username else "YOU LOSE"
-            elif result.get("room_closed"):
-                online_room = None
-                pvp_message = "Room closed."
-        except Exception:
-            pass
-        finally:
-            online_match_busy = False
-
-    threading.Thread(target=worker, daemon=True).start()
+    with pvp_ws_lock:
+        pvp_ws_payload = payload
+    pvp_last_send = time.time()
+    if not pvp_ws_running or pvp_ws_code != code:
+        pvp_ws_code = code
+        pvp_ws_running = True
+        pvp_ws_thread = threading.Thread(target=_pvp_ws_worker, args=(code, online_token), daemon=True)
+        pvp_ws_thread.start()
 
 def admin_login():
     global admin_message, admin_unlocked, admin_players
