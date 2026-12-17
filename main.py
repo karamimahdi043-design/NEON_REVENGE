@@ -38,18 +38,18 @@ BIG = pygame.font.SysFont("consolas", 42, bold=True)
 HUGE = pygame.font.SysFont("consolas", 65, bold=True)
 
 WHITE = (240, 245, 255)
-CYAN = (115, 190, 205)
-BLUE = (70, 125, 155)
-PURPLE = (105, 135, 145)
-PINK = (190, 105, 95)
-RED = (190, 75, 70)
-GREEN = (120, 190, 125)
-YELLOW = (210, 185, 105)
-ORANGE = (190, 135, 75)
+CYAN = (0, 230, 255)
+BLUE = (50, 110, 255)
+PURPLE = (190, 50, 255)
+PINK = (255, 40, 150)
+RED = (255, 65, 70)
+GREEN = (50, 255, 130)
+YELLOW = (255, 220, 60)
+ORANGE = (255, 145, 40)
 
-DARK = (8, 13, 17)
-GRID = (22, 31, 35)
-PANEL = (16, 24, 30)
+DARK = (7, 9, 20)
+GRID = (18, 24, 45)
+PANEL = (12, 17, 35)
 
 SAVE_FILE = "neon_revenge_save.json"
 
@@ -3088,7 +3088,7 @@ def draw_room_lobby():
         draw_text(online_txt, SMALL, GREEN if item.get("online") else (110,120,135), 205, fy)
         friend_rp = int(item.get("rank_points", 0) or 0)
         draw_text(f"RANK: {rank_title(friend_rp)}", SMALL, YELLOW, 70, fy + 18)
-        draw_text(f"{friend_rp} RP", SMALL, (170,180,195), 205, fy + 18)
+        draw_text(f"{friend_rp} RP", SMALL, (180,190,205), 205, fy + 18)
         btn = pygame.Rect(320, fy-14, 125, 30)
         pygame.draw.rect(screen, PINK if item.get("online") else (70,75,85), btn, border_radius=6)
         draw_text("INVITE", SMALL, WHITE if item.get("online") else (160,165,175), btn.centerx, btn.centery, True)
@@ -3151,9 +3151,9 @@ def online_load_leaderboard():
 
 
 def draw_profile_screen():
-    screen.fill((9, 13, 27))
+    screen.fill(DARK)
     draw_text("PLAYER PROFILE", HUGE, CYAN, WIDTH//2, 55, True)
-    pygame.draw.rect(screen, (19, 27, 47), (WIDTH//2-410, 115, 820, 540), border_radius=18)
+    pygame.draw.rect(screen, PANEL, (WIDTH//2-410, 115, 820, 540), border_radius=18)
     pygame.draw.rect(screen, CYAN, (WIDTH//2-410, 115, 820, 540), 2, border_radius=18)
     p = online_profile or {}
     avatar_colors = [CYAN, PINK, PURPLE, GREEN, ORANGE, BLUE, YELLOW, (210,220,235)]
@@ -3165,18 +3165,18 @@ def draw_profile_screen():
     draw_text("LEFT / RIGHT TO CHANGE", SMALL, WHITE, ax, ay+120, True)
     draw_text(p.get("username", online_username), BIG, WHITE, WIDTH//2+100, 160, True)
     draw_text(f"LEVEL {p.get('level',1)}   •   {p.get('xp',0)} XP", FONT, YELLOW, WIDTH//2+100, 205, True)
-    pygame.draw.rect(screen, (50,60,78), (WIDTH//2-5, 230, 330, 14), border_radius=7)
+    pygame.draw.rect(screen, GRID, (WIDTH//2-5, 230, 330, 14), border_radius=7)
     pygame.draw.rect(screen, GREEN, (WIDTH//2-5, 230, int(330*min(1,p.get('level_progress',0)/500)), 14), border_radius=7)
     stats = [("WINS",p.get('wins',0)),("LOSSES",p.get('losses',0)),("KILLS",p.get('kills',0)),("DEATHS",p.get('deaths',0)),("RANK POINTS",p.get('rank_points',0))]
     for i,(label,value) in enumerate(stats):
         col=i%3; row=i//3
         x=WIDTH//2-250+col*205; y=330+row*75
-        pygame.draw.rect(screen,(12,19,35),(x,y,180,58),border_radius=9)
-        draw_text(label,SMALL,(150,170,195),x+90,y+17,True)
+        pygame.draw.rect(screen,PANEL,(x,y,180,58),border_radius=9)
+        draw_text(label,SMALL,(110,120,140),x+90,y+17,True)
         draw_text(str(value),FONT,CYAN,x+90,y+41,True)
     history_items = online_profile_history[:2]
     for i, item in enumerate(history_items):
-        draw_text(f"RECENT: {item.get('mode','MATCH')}  {item.get('result','--')}  +{item.get('xp_earned',0)} XP", SMALL, GREEN if item.get('result') == 'VICTORY' else (170,180,195), WIDTH//2-350, 475+i*20)
+        draw_text(f"RECENT: {item.get('mode','MATCH')}  {item.get('result','--')}  +{item.get('xp_earned',0)} XP", SMALL, GREEN if item.get('result') == 'VICTORY' else (180,190,205), WIDTH//2-350, 475+i*20)
     mission = online_daily_mission or {}
     mission_text = f"DAILY: {mission.get('title','Complete one online match')}  {mission.get('progress',0)}/{mission.get('target',1)}  +{mission.get('reward',80)} XP"
     draw_text(mission_text, SMALL, YELLOW, WIDTH//2+15, 475)
@@ -3187,19 +3187,20 @@ def draw_profile_screen():
     draw_text("BIO (MAX 80 CHARACTERS)", SMALL, CYAN, WIDTH//2-350, 525)
     pygame.draw.rect(screen, DARK, (WIDTH//2-350, 545, 700, 38), border_radius=7)
     pygame.draw.rect(screen, PURPLE, (WIDTH//2-350, 545, 700, 38), 2, border_radius=7)
-    draw_text(online_profile_bio_edit or "Write a short bio...", SMALL, WHITE if online_profile_bio_edit else (105,115,135), WIDTH//2-335, 564)
+    draw_text(online_profile_bio_edit or "Write a short bio...", SMALL, WHITE if online_profile_bio_edit else (110,120,140), WIDTH//2-335, 564)
     save_btn=pygame.Rect(WIDTH//2+190,590,150,42)
     back_btn=pygame.Rect(WIDTH//2-340,590,150,42)
     pygame.draw.rect(screen,GREEN,save_btn,border_radius=8); draw_text("SAVE PROFILE",SMALL,DARK,save_btn.centerx,save_btn.centery,True)
-    pygame.draw.rect(screen,(70,80,100),back_btn,border_radius=8); draw_text("BACK",SMALL,WHITE,back_btn.centerx,back_btn.centery,True)
-    draw_text("Click the bio field to edit it. Your profile is stored on the game server.",SMALL,(150,165,185),WIDTH//2,650,True)
+    pygame.draw.rect(screen,BLUE,back_btn,border_radius=8); draw_text("BACK",SMALL,WHITE,back_btn.centerx,back_btn.centery,True)
+    draw_text("Click the bio field to edit it. Your profile is stored on the game server.",SMALL,(180,190,205),WIDTH//2,650,True)
 
 
 def draw_leaderboard_screen():
-    screen.fill((9, 13, 27))
+    screen.fill(DARK)
     draw_text("GLOBAL LEADERBOARD", HUGE, CYAN, WIDTH//2, 55, True)
     draw_text("TOP 20 PLAYERS  •  RANK POINTS", SMALL, YELLOW, WIDTH//2, 105, True)
-    pygame.draw.rect(screen,(19,27,47),(WIDTH//2-450,135,900,475),border_radius=16)
+    pygame.draw.rect(screen,PANEL,(WIDTH//2-450,135,900,475),border_radius=16)
+    pygame.draw.rect(screen,CYAN,(WIDTH//2-450,135,900,475),2,border_radius=16)
     for i,item in enumerate(online_leaderboard[:12]):
         y=160+i*34
         if i==0: color=YELLOW
@@ -3211,7 +3212,7 @@ def draw_leaderboard_screen():
         draw_text(f"W {item.get('wins',0)}",SMALL,GREEN,WIDTH//2+110,y)
         draw_text(f"{item.get('rank_points',0)} RP",SMALL,YELLOW,WIDTH//2+260,y)
     back_btn=pygame.Rect(WIDTH//2-90,630,180,42)
-    pygame.draw.rect(screen,(70,80,100),back_btn,border_radius=8)
+    pygame.draw.rect(screen,BLUE,back_btn,border_radius=8)
     draw_text("BACK",SMALL,WHITE,back_btn.centerx,back_btn.centery,True)
 
 
