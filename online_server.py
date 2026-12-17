@@ -11,7 +11,7 @@ import time
 
 DB_FILE = os.environ.get('NEON_DB_PATH', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'neon_online.db'))
 TOKEN_TTL = 24 * 60 * 60
-ADMIN_PASSWORD = os.environ.get('NEON_ADMIN_PASSWORD', '').strip()
+ADMIN_PASSWORD = os.environ.get('NEON_ADMIN_PASSWORD', 'CHANGE_THIS_ADMIN_PASSWORD_BEFORE_DEPLOY')
 
 DB_LOCK = threading.Lock()
 ROOM_LOCK = threading.Lock()
@@ -37,6 +37,8 @@ COOP_BOSSES = [
 
 
 def db():
+    # WAL lets readers continue while a short write transaction is committed.
+    # busy_timeout avoids immediate SQLITE_BUSY failures under concurrent users.
     conn = sqlite3.connect(DB_FILE, timeout=15)
     conn.row_factory = sqlite3.Row
     conn.execute('PRAGMA busy_timeout=15000')
@@ -94,44 +96,11 @@ def init_db():
             user_id INTEGER NOT NULL, day_key INTEGER NOT NULL, reward INTEGER NOT NULL,
             PRIMARY KEY(user_id, day_key), FOREIGN KEY(user_id) REFERENCES users(id)
         );
-        CREATE TABLE IF NOT EXISTS user_inventory (
-            user_id INTEGER NOT NULL, item_code TEXT NOT NULL, purchased_at REAL NOT NULL,
-            PRIMARY KEY(user_id,item_code), FOREIGN KEY(user_id) REFERENCES users(id)
-        );
-        CREATE TABLE IF NOT EXISTS user_mission_claims (
-            user_id INTEGER NOT NULL, mission_code TEXT NOT NULL, period_key TEXT NOT NULL,
-            claimed_at REAL NOT NULL, PRIMARY KEY(user_id,mission_code,period_key),
-            FOREIGN KEY(user_id) REFERENCES users(id)
-        );
-        CREATE TABLE IF NOT EXISTS user_achievement_claims (
-            user_id INTEGER NOT NULL, achievement_code TEXT NOT NULL, claimed_at REAL NOT NULL,
-            PRIMARY KEY(user_id,achievement_code), FOREIGN KEY(user_id) REFERENCES users(id)
-        );
-        CREATE TABLE IF NOT EXISTS clans (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE COLLATE NOCASE,
-            tag TEXT NOT NULL UNIQUE COLLATE NOCASE, owner_id INTEGER NOT NULL,
-            created_at REAL NOT NULL, FOREIGN KEY(owner_id) REFERENCES users(id)
-        );
-        CREATE TABLE IF NOT EXISTS clan_members (
-            clan_id INTEGER NOT NULL, user_id INTEGER NOT NULL, role TEXT NOT NULL DEFAULT 'member',
-            joined_at REAL NOT NULL, contribution INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY(clan_id,user_id), UNIQUE(user_id),
-            FOREIGN KEY(clan_id) REFERENCES clans(id), FOREIGN KEY(user_id) REFERENCES users(id)
-        );
-        CREATE TABLE IF NOT EXISTS world_boss (
-            id INTEGER PRIMARY KEY CHECK(id=1), name TEXT NOT NULL, hp INTEGER NOT NULL,
-            max_hp INTEGER NOT NULL, season INTEGER NOT NULL DEFAULT 1, updated_at REAL NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS world_boss_contrib (
-            user_id INTEGER NOT NULL, damage INTEGER NOT NULL DEFAULT 0,
-            last_attack REAL NOT NULL DEFAULT 0, PRIMARY KEY(user_id),
-            FOREIGN KEY(user_id) REFERENCES users(id)
-        );
-        CREATE TABLE IF NOT EXISTS season_config (
-            id INTEGER PRIMARY KEY CHECK(id=1), number INTEGER NOT NULL, name TEXT NOT NULL,
-            start_at REAL NOT NULL, end_at REAL NOT NULL
-        );
         ''')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_sessions_user_seen ON sessions(user_id, last_seen)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_match_history_user_created ON match_history(user_id, created_at DESC)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_friend_requests_receiver_status ON friend_requests(receiver_id, status, created_at DESC)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_friends_user ON friends(user_id)')
         conn.commit()
         # Lightweight migration for existing V1-V8 databases.
         for col, definition in (("play_seconds", "REAL NOT NULL DEFAULT 0"), ("play_last", "REAL NOT NULL DEFAULT 0")):
@@ -158,18 +127,6 @@ def init_db():
                 conn.commit()
             except sqlite3.OperationalError:
                 pass
-        for col, definition in (("coins", "INTEGER NOT NULL DEFAULT 0"), ("season_xp", "INTEGER NOT NULL DEFAULT 0"), ("season_number", "INTEGER NOT NULL DEFAULT 1"), ("equipped_skin", "TEXT NOT NULL DEFAULT 'NEON'")):
-            try:
-                conn.execute(f'ALTER TABLE users ADD COLUMN {col} {definition}')
-            except sqlite3.OperationalError:
-                pass
-        conn.execute('CREATE INDEX IF NOT EXISTS idx_sessions_user_seen ON sessions(user_id,last_seen)')
-        conn.execute('CREATE INDEX IF NOT EXISTS idx_match_history_user_created ON match_history(user_id,created_at)')
-        conn.execute('CREATE INDEX IF NOT EXISTS idx_clan_members_user ON clan_members(user_id)')
-        now_init=time.time()
-        conn.execute("INSERT OR IGNORE INTO world_boss(id,name,hp,max_hp,season,updated_at) VALUES(1,'VOID COLOSSUS',100000,100000,1,?)", (now_init,))
-        conn.execute("INSERT OR IGNORE INTO season_config(id,number,name,start_at,end_at) VALUES(1,1,'NEON UPRISING',?,?)", (now_init,now_init+30*86400))
-        conn.commit()
         conn.close()
 
 
@@ -205,208 +162,6 @@ def response(ok, message='', **extra):
     out = {'ok': ok, 'message': message}
     out.update(extra)
     return out
-
-
-
-# ---------------------- V9 LIVE FEATURES ----------------------
-SHOP_ITEMS = [
-    {'code':'NEON','name':'NEON CORE','price':0,'rarity':'DEFAULT','color':'CYAN'},
-    {'code':'VOLT','name':'VOLT RUNNER','price':350,'rarity':'RARE','color':'YELLOW'},
-    {'code':'VOID','name':'VOID WALKER','price':700,'rarity':'EPIC','color':'PURPLE'},
-    {'code':'OVERLORD','name':'OVERLORD','price':1400,'rarity':'LEGENDARY','color':'PINK'},
-]
-SEASON_REWARDS = {1:100, 2:150, 3:200, 4:250, 5:400, 6:500, 7:650, 8:800, 9:1000, 10:1500}
-
-def _feature_dashboard(user):
-    with DB_LOCK:
-        conn=db()
-        now=time.time()
-        season=conn.execute('SELECT * FROM season_config WHERE id=1').fetchone()
-        if season and now>=float(season['end_at']):
-            next_number=int(season['number'])+1
-            conn.execute('UPDATE season_config SET number=?,name=?,start_at=?,end_at=? WHERE id=1 AND end_at<=?',(next_number,f'NEON UPRISING {next_number}',now,now+30*86400,now))
-            season=conn.execute('SELECT * FROM season_config WHERE id=1').fetchone()
-        if not season:
-            conn.execute('INSERT INTO season_config(id,number,name,start_at,end_at) VALUES(1,1,?,?,?)',('NEON UPRISING',now,now+30*86400))
-            season=conn.execute('SELECT * FROM season_config WHERE id=1').fetchone()
-        conn.execute('UPDATE users SET season_xp=0,season_number=? WHERE id=? AND season_number!=?',(season['number'],user['id'],season['number']))
-        conn.commit()
-        row=conn.execute('SELECT coins,season_xp,equipped_skin FROM users WHERE id=?',(user['id'],)).fetchone()
-        inv=conn.execute('SELECT item_code FROM user_inventory WHERE user_id=?',(user['id'],)).fetchall()
-        claims=conn.execute('SELECT mission_code,period_key FROM user_mission_claims WHERE user_id=?',(user['id'],)).fetchall()
-        ach=conn.execute('SELECT achievement_code FROM user_achievement_claims WHERE user_id=?',(user['id'],)).fetchall()
-        member=conn.execute('SELECT c.id,c.name,c.tag,cm.role,cm.contribution FROM clan_members cm JOIN clans c ON c.id=cm.clan_id WHERE cm.user_id=?',(user['id'],)).fetchone()
-        stats=conn.execute('SELECT COUNT(*) n, COALESCE(SUM(CASE WHEN result="VICTORY" THEN 1 ELSE 0 END),0) wins, COALESCE(SUM(xp_earned),0) xp, COALESCE(SUM(CASE WHEN created_at>=? THEN 1 ELSE 0 END),0) today_matches, COALESCE(SUM(CASE WHEN result="VICTORY" AND created_at>=? THEN 1 ELSE 0 END),0) week_wins FROM match_history WHERE user_id=?',(int(now//86400)*86400,now-7*86400,user['id'])).fetchone()
-        userstats=conn.execute('SELECT kills,wins,play_seconds FROM users WHERE id=?',(user['id'],)).fetchone()
-        conn.close()
-    day=str(int(now//86400)); week=str(int(now//(7*86400)))
-    season_xp=int(row['season_xp'] or 0); level=min(10,season_xp//500)
-    missions=[
-      {'code':'MATCH_1','title':'DAILY DEPLOYMENT','description':'Complete 1 online match today','progress':min(1,int(stats['today_matches'] or 0)),'target':1,'reward':80},
-      {'code':'WIN_3','title':'WEEKLY VICTORY','description':'Win 3 online matches this week','progress':min(3,int(stats['week_wins'] or 0)),'target':3,'reward':180},
-    ]
-    claimset={(r['mission_code'],r['period_key']) for r in claims}
-    for m in missions:
-        period=week if m['code']=='WIN_3' else day
-        m['claimed']=(m['code'],period) in claimset
-        m['complete']=m['progress']>=m['target']
-    achievements=[
-      {'code':'FIRST_WIN','title':'FIRST WIN','description':'Win your first online match','progress':min(1,int(stats['wins'] or 0)),'target':1,'reward':150},
-      {'code':'VETERAN_10','title':'VETERAN','description':'Complete 10 online matches','progress':min(10,int(stats['n'] or 0)),'target':10,'reward':300},
-      {'code':'FRAG_100','title':'CENTURION','description':'Reach 100 total kills','progress':min(100,int(userstats['kills'] or 0)),'target':100,'reward':500},
-    ]
-    achset={r['achievement_code'] for r in ach}
-    for a in achievements:
-        a['claimed']=a['code'] in achset; a['complete']=a['progress']>=a['target']
-    return {'coins':int(row['coins'] or 0),'equipped_skin':row['equipped_skin'],'inventory':[r['item_code'] for r in inv],
-            'season':{'name':season['name'],'number':int(season['number']),'xp':season_xp,'level':level,'next_xp':(level+1)*500 if level<10 else 5000,'max_level':10,'end_at':float(season['end_at'])},
-            'missions':missions,'achievements':achievements,'clan':dict(member) if member else None}
-
-def _feature_action(req,user):
-    action=req.get('action')
-    uid=int(user['id']); now=time.time()
-    if action=='feature_dashboard':
-        return response(True,**_feature_dashboard(user),shop=SHOP_ITEMS)
-    if action=='shop_buy':
-        code=str(req.get('item_code') or '').upper(); item=next((x for x in SHOP_ITEMS if x['code']==code),None)
-        if not item: return response(False,'Unknown cosmetic item.')
-        with DB_LOCK:
-            conn=db(); owned=conn.execute('SELECT 1 FROM user_inventory WHERE user_id=? AND item_code=?',(uid,code)).fetchone()
-            if owned or code=='NEON': conn.close(); return response(False,'Item already owned.')
-            cur=conn.execute('UPDATE users SET coins=coins-? WHERE id=? AND coins>=?',(item['price'],uid,item['price']))
-            if cur.rowcount!=1: conn.close(); return response(False,'Not enough coins.')
-            conn.execute('INSERT INTO user_inventory(user_id,item_code,purchased_at) VALUES(?,?,?)',(uid,code,now)); conn.commit(); conn.close()
-        return response(True,'Cosmetic purchased.',coins=_feature_dashboard(user)['coins'],item_code=code)
-    if action=='shop_equip':
-        code=str(req.get('item_code') or '').upper()
-        with DB_LOCK:
-            conn=db(); owned=(code=='NEON') or bool(conn.execute('SELECT 1 FROM user_inventory WHERE user_id=? AND item_code=?',(uid,code)).fetchone())
-            if not owned: conn.close(); return response(False,'You do not own this skin.')
-            conn.execute('UPDATE users SET equipped_skin=? WHERE id=?',(code,uid)); conn.commit(); conn.close()
-        return response(True,'Skin equipped.',equipped_skin=code)
-    if action in ('mission_claim','achievement_claim'):
-        code=str(req.get('code') or '').upper(); data=_feature_dashboard(user)
-        collection=data['missions'] if action=='mission_claim' else data['achievements']
-        item=next((x for x in collection if x['code']==code),None)
-        if not item or not item['complete']: return response(False,'Requirement not completed.')
-        period=(str(int(now//(7*86400))) if code=='WIN_3' else str(int(now//86400))) if action=='mission_claim' else 'all'
-        table='user_mission_claims' if action=='mission_claim' else 'user_achievement_claims'
-        cols='user_id,mission_code,period_key,claimed_at' if action=='mission_claim' else 'user_id,achievement_code,claimed_at'
-        vals=(uid,code,period,now) if action=='mission_claim' else (uid,code,now)
-        try:
-            with DB_LOCK:
-                conn=db(); conn.execute(f'INSERT INTO {table}({cols}) VALUES({",".join(["?"]*len(vals))})',vals)
-                conn.execute('UPDATE users SET coins=coins+? WHERE id=?',(item['reward'],uid)); conn.commit(); conn.close()
-        except sqlite3.IntegrityError:
-            return response(False,'Reward already claimed.')
-        return response(True,'Reward claimed.',reward=item['reward'],coins=_feature_dashboard(user)['coins'])
-    if action=='battlepass_claim':
-        data=_feature_dashboard(user); level=int(data['season']['level'])
-        try: target=int(req.get('level',level))
-        except (ValueError,TypeError): return response(False,'Invalid tier.')
-        if target<1 or target>10 or target>level: return response(False,'Tier not unlocked.')
-        season_number=int(data['season']['number'])
-        with DB_LOCK:
-            conn=db()
-            while target>0:
-                code=f'S{season_number}_T{target}'
-                exists=conn.execute('SELECT 1 FROM user_achievement_claims WHERE user_id=? AND achievement_code=?',(uid,code)).fetchone()
-                if not exists: break
-                target-=1
-            if target<1: conn.close(); return response(False,'All unlocked tiers have been claimed.')
-            code=f'S{season_number}_T{target}'
-            reward=SEASON_REWARDS[target]
-            conn.execute('INSERT INTO user_achievement_claims(user_id,achievement_code,claimed_at) VALUES(?,?,?)',(uid,code,now))
-            conn.execute('UPDATE users SET coins=coins+? WHERE id=?',(reward,uid)); conn.commit(); conn.close()
-        return response(True,'Battle pass reward claimed.',reward=reward,coins=_feature_dashboard(user)['coins'])
-    if action=='clan_create':
-        name=re.sub(r'[^A-Za-z0-9 _-]','',str(req.get('name') or '')).strip()[:24]
-        tag=re.sub(r'[^A-Za-z0-9]','',str(req.get('tag') or '')).upper()[:5]
-        if len(name)<3 or len(tag)<2: return response(False,'Clan name needs 3+ chars and tag needs 2-5 letters/numbers.')
-        with DB_LOCK:
-            conn=db()
-            if conn.execute('SELECT 1 FROM clan_members WHERE user_id=?',(uid,)).fetchone(): conn.close(); return response(False,'Leave your current clan first.')
-            try:
-                cur=conn.execute('INSERT INTO clans(name,tag,owner_id,created_at) VALUES(?,?,?,?)',(name,tag,uid,now)); cid=cur.lastrowid
-                conn.execute('INSERT INTO clan_members(clan_id,user_id,role,joined_at) VALUES(?,?,"leader",?)',(cid,uid,now)); conn.commit()
-            except sqlite3.IntegrityError:
-                conn.close(); return response(False,'Clan name or tag is already taken.')
-            conn.close()
-        return response(True,'Clan created.',clan={'name':name,'tag':tag,'role':'leader'})
-    if action=='clan_join':
-        tag=str(req.get('tag') or '').strip().upper()
-        with DB_LOCK:
-            conn=db(); clan=conn.execute('SELECT id,name,tag FROM clans WHERE tag=? COLLATE NOCASE',(tag,)).fetchone()
-            if not clan: conn.close(); return response(False,'Clan not found.')
-            if conn.execute('SELECT 1 FROM clan_members WHERE user_id=?',(uid,)).fetchone(): conn.close(); return response(False,'Leave your current clan first.')
-            count=conn.execute('SELECT COUNT(*) n FROM clan_members WHERE clan_id=?',(clan['id'],)).fetchone()['n']
-            if count>=30: conn.close(); return response(False,'Clan is full (30 members).')
-            conn.execute('INSERT INTO clan_members(clan_id,user_id,role,joined_at) VALUES(?,?,"member",?)',(clan['id'],uid,now)); conn.commit(); conn.close()
-        return response(True,'Joined clan.',clan={'name':clan['name'],'tag':clan['tag'],'role':'member'})
-    if action=='clan_leave':
-        with DB_LOCK:
-            conn=db(); m=conn.execute('SELECT clan_id,role FROM clan_members WHERE user_id=?',(uid,)).fetchone()
-            if not m: conn.close(); return response(False,'You are not in a clan.')
-            if m['role']=='leader':
-                other=conn.execute('SELECT user_id FROM clan_members WHERE clan_id=? AND user_id!=? ORDER BY joined_at LIMIT 1',(m['clan_id'],uid)).fetchone()
-                if other: conn.execute('UPDATE clan_members SET role="leader" WHERE clan_id=? AND user_id=?',(m['clan_id'],other['user_id']))
-                else: conn.execute('DELETE FROM clans WHERE id=?',(m['clan_id'],))
-            conn.execute('DELETE FROM clan_members WHERE user_id=?',(uid,)); conn.commit(); conn.close()
-        return response(True,'Left clan.')
-    if action=='clan_leaderboard':
-        with DB_LOCK:
-            conn=db(); rows=conn.execute('''SELECT c.name,c.tag,COUNT(cm.user_id) members,COALESCE(SUM(cm.contribution),0) score
-              FROM clans c LEFT JOIN clan_members cm ON cm.clan_id=c.id GROUP BY c.id ORDER BY score DESC,members DESC LIMIT 10''').fetchall(); conn.close()
-        return response(True,clans=[dict(r) for r in rows])
-    if action=='world_boss_state':
-        with DB_LOCK:
-            conn=db(); b=conn.execute('SELECT * FROM world_boss WHERE id=1').fetchone()
-            top=conn.execute('SELECT u.username,c.damage FROM world_boss_contrib c JOIN users u ON u.id=c.user_id ORDER BY c.damage DESC LIMIT 5').fetchall(); me=conn.execute('SELECT damage,last_attack FROM world_boss_contrib WHERE user_id=?',(uid,)).fetchone(); conn.close()
-        return response(True,boss=dict(b),my_damage=int(me['damage']) if me else 0,next_attack=max(0,10-(now-float(me['last_attack']))) if me else 0,top=[dict(x) for x in top])
-    if action=='world_boss_attack':
-        with DB_LOCK:
-            conn=db(); b=conn.execute('SELECT hp,max_hp FROM world_boss WHERE id=1').fetchone()
-            if not b: conn.close(); return response(False,'World boss unavailable.')
-            row=conn.execute('SELECT damage,last_attack FROM world_boss_contrib WHERE user_id=?',(uid,)).fetchone()
-            if row and now-float(row['last_attack'])<10: conn.close(); return response(False,'Attack cooldown active.',cooldown=10-(now-float(row['last_attack'])))
-            damage=100
-            newhp=max(0,int(b['hp'])-damage)
-            conn.execute('UPDATE world_boss SET hp=?,updated_at=? WHERE id=1',(newhp,now))
-            conn.execute('''INSERT INTO world_boss_contrib(user_id,damage,last_attack) VALUES(?,?,?)
-             ON CONFLICT(user_id) DO UPDATE SET damage=damage+excluded.damage,last_attack=excluded.last_attack''',(uid,damage,now))
-            conn.execute('UPDATE users SET coins=coins+5,season_xp=season_xp+10 WHERE id=?',(uid,))
-            conn.execute('UPDATE clan_members SET contribution=contribution+? WHERE user_id=?',(damage,uid))
-            if newhp==0:
-                conn.execute('UPDATE users SET coins=coins+100 WHERE id IN (SELECT user_id FROM world_boss_contrib)')
-                conn.execute('UPDATE world_boss SET name="VOID COLOSSUS",hp=100000,max_hp=100000,season=season+1,updated_at=? WHERE id=1',(now,))
-                conn.execute('DELETE FROM world_boss_contrib')
-            conn.commit(); conn.close()
-        return response(True,'World boss hit!',damage=damage,boss_hp=newhp,coins=_feature_dashboard(user)['coins'])
-    if action=='admin_feature_stats':
-        if not ADMIN_PASSWORD or not secrets.compare_digest(str(req.get('admin_password') or ''),ADMIN_PASSWORD): return response(False,'Invalid developer password.')
-        with DB_LOCK:
-            conn=db(); total=conn.execute('SELECT COUNT(*) n FROM users').fetchone()['n']; coins=conn.execute('SELECT COALESCE(SUM(coins),0) n FROM users').fetchone()['n']; clans=conn.execute('SELECT COUNT(*) n FROM clans').fetchone()['n']; inv=conn.execute('SELECT COUNT(*) n FROM user_inventory').fetchone()['n']; boss=conn.execute('SELECT hp,max_hp,season FROM world_boss WHERE id=1').fetchone(); conn.close()
-        return response(True,stats={'players':total,'coins_in_circulation':coins,'clans':clans,'cosmetics_owned':inv,'world_boss':dict(boss)})
-    if action=='admin_feature_grant':
-        if not ADMIN_PASSWORD or not secrets.compare_digest(str(req.get('admin_password') or ''),ADMIN_PASSWORD): return response(False,'Invalid developer password.')
-        target=str(req.get('username') or '').strip()
-        try: amount=int(req.get('amount',0))
-        except (ValueError,TypeError): return response(False,'Invalid amount.')
-        if not target or not 1<=amount<=100000: return response(False,'Grant amount must be 1-100000.')
-        with DB_LOCK:
-            conn=db(); cur=conn.execute('UPDATE users SET coins=coins+? WHERE username=? COLLATE NOCASE',(amount,target)); conn.commit(); conn.close()
-        return response(cur.rowcount==1,'Coins granted.' if cur.rowcount==1 else 'Player not found.',amount=amount)
-    if action=='admin_boss_reset':
-        if not ADMIN_PASSWORD or not secrets.compare_digest(str(req.get('admin_password') or ''),ADMIN_PASSWORD): return response(False,'Invalid developer password.')
-        with DB_LOCK:
-            conn=db(); conn.execute('UPDATE world_boss SET hp=max_hp,updated_at=? WHERE id=1',(now,)); conn.execute('DELETE FROM world_boss_contrib'); conn.commit(); conn.close()
-        return response(True,'World boss reset.')
-    if action=='admin_advance_season':
-        if not ADMIN_PASSWORD or not secrets.compare_digest(str(req.get('admin_password') or ''),ADMIN_PASSWORD): return response(False,'Invalid developer password.')
-        with DB_LOCK:
-            conn=db(); cur=conn.execute('UPDATE season_config SET number=number+1,name=?,start_at=?,end_at=? WHERE id=1',(f'NEON UPRISING {int(conn.execute("SELECT number FROM season_config WHERE id=1").fetchone()[0])+1}',now,now+30*86400)); conn.commit(); season=conn.execute('SELECT number,name,end_at FROM season_config WHERE id=1').fetchone(); conn.close()
-        return response(True,'New season started.',season=dict(season))
-    return None
 
 
 def handle(req, authenticated_user=None):
@@ -459,40 +214,77 @@ def handle(req, authenticated_user=None):
             conn.close()
         return response(True, 'Login successful.', username=row['username'], token=token)
 
-    if action in ('admin_login','admin_players','admin_feature_stats','admin_feature_grant','admin_boss_reset','admin_advance_season'):
-        if not ADMIN_PASSWORD or not secrets.compare_digest(str(req.get('admin_password') or ''), ADMIN_PASSWORD):
+    # Developer authentication is independent from a normal player login.
+    # The password is supplied by the host environment, never embedded here.
+    if action == 'admin_login':
+        supplied = str(req.get('admin_password') or '')
+        if not ADMIN_PASSWORD or ADMIN_PASSWORD == 'CHANGE_THIS_ADMIN_PASSWORD_BEFORE_DEPLOY':
+            return response(False, 'Developer password is not configured on the server.')
+        if not secrets.compare_digest(supplied, ADMIN_PASSWORD):
             return response(False, 'Invalid developer password.')
-        if action == 'admin_login':
-            return response(True, 'Developer access granted.')
-        if action == 'admin_feature_stats':
-            return _feature_action(req, {'id':0,'username':'ADMIN'})
-        if action in ('admin_feature_grant','admin_boss_reset','admin_advance_season'):
-            return _feature_action(req, {'id':0,'username':'ADMIN'})
+        return response(True, 'Developer access granted.')
+
+    if action == 'admin_players':
+        supplied = str(req.get('admin_password') or '')
+        if not ADMIN_PASSWORD or ADMIN_PASSWORD == 'CHANGE_THIS_ADMIN_PASSWORD_BEFORE_DEPLOY':
+            return response(False, 'Developer password is not configured on the server.')
+        if not secrets.compare_digest(supplied, ADMIN_PASSWORD):
+            return response(False, 'Invalid developer password.')
+        with DB_LOCK:
+            conn = db()
+            rows = conn.execute('''
+                SELECT id, username, created_at, last_seen, rank_points, play_seconds,
+                       avatar, bio, xp, wins, losses, kills, deaths
+                FROM users ORDER BY id ASC
+            ''').fetchall()
+            history_rows = conn.execute('''
+                SELECT user_id, mode, result, xp_earned, created_at
+                FROM match_history
+                ORDER BY id DESC
+            ''').fetchall()
+            conn.close()
+
+        now = time.time()
+        histories = {}
+        for h in history_rows:
+            bucket = histories.setdefault(int(h['user_id']), [])
+            if len(bucket) < 10:
+                bucket.append({
+                    'mode': h['mode'], 'result': h['result'],
+                    'xp_earned': int(h['xp_earned'] or 0),
+                    'created_at': float(h['created_at'] or 0)
+                })
+
+        players = []
+        total_play_seconds = 0
+        online_count = 0
+        for r in rows:
+            seconds = int(max(0, float(r['play_seconds'] or 0)))
+            online = (now - float(r['last_seen'] or 0)) < 90
+            total_play_seconds += seconds
+            online_count += int(online)
+            xp = int(r['xp'] or 0)
+            players.append({
+                'id': int(r['id']), 'username': r['username'], 'online': online,
+                'created_at': float(r['created_at'] or 0),
+                'last_seen': float(r['last_seen'] or 0),
+                'rank_points': int(r['rank_points'] or 0),
+                'play_seconds': seconds, 'hours': seconds // 3600,
+                'minutes': (seconds % 3600) // 60,
+                'avatar': int(r['avatar'] or 0), 'bio': r['bio'] or '',
+                'xp': xp, 'level': 1 + xp // 500,
+                'wins': int(r['wins'] or 0), 'losses': int(r['losses'] or 0),
+                'kills': int(r['kills'] or 0), 'deaths': int(r['deaths'] or 0),
+                'match_history': histories.get(int(r['id']), [])
+            })
+        return response(
+            True, players=players, total_players=len(players),
+            online_players=online_count, total_play_seconds=total_play_seconds
+        )
+
     user = authenticated_user or get_user_by_token(req.get('token'))
     if not user:
         return response(False, 'Please log in first.')
-
-    if action == 'admin_players':
-        # Admin credentials are checked above; return gameplay-safe account data only.
-        with DB_LOCK:
-            conn = db()
-            rows = conn.execute('SELECT id,username,created_at,last_seen,rank_points,play_seconds,coins,season_xp,xp,wins,losses,kills,deaths,avatar,bio,equipped_skin FROM users ORDER BY id ASC').fetchall()
-            conn.close()
-        now = time.time()
-        players = []
-        for r in rows:
-            online = (now - float(r['last_seen'] or 0)) < 90
-            seconds = int(max(0, float(r['play_seconds'] or 0)))
-            players.append({
-                'id': int(r['id']), 'username': r['username'], 'online': online,
-                'rank_points': int(r['rank_points'] or 0), 'play_seconds': seconds, 'coins':int(r['coins'] or 0), 'season_xp':int(r['season_xp'] or 0), 'xp':int(r['xp'] or 0), 'wins':int(r['wins'] or 0), 'losses':int(r['losses'] or 0), 'kills':int(r['kills'] or 0), 'deaths':int(r['deaths'] or 0), 'avatar':int(r['avatar'] or 0), 'bio':r['bio'] or '', 'equipped_skin':r['equipped_skin'],
-                'hours': seconds // 3600, 'minutes': (seconds % 3600) // 60
-            })
-        return response(True, players=players, total_players=len(players), online_players=sum(1 for p in players if p['online']), total_play_seconds=sum(p['play_seconds'] for p in players))
-
-    feature_result = _feature_action(req, user)
-    if feature_result is not None:
-        return feature_result
 
     if action == 'resume':
         return response(True, 'Session resumed.', username=user['username'], rank_points=int(user['rank_points']) if 'rank_points' in user.keys() else 0)
@@ -1037,9 +829,9 @@ def handle(req, authenticated_user=None):
                     with DB_LOCK:
                         conn = db()
                         for pname in room['players']:
-                            conn.execute('''UPDATE users SET wins=wins+?, losses=losses+?, xp=xp+?, rank_points=rank_points+?, coins=coins+?, season_xp=season_xp+?
+                            conn.execute('''UPDATE users SET wins=wins+?, losses=losses+?, xp=xp+?, rank_points=rank_points+?
                                             WHERE username=? COLLATE NOCASE''',
-                                         (int(won), int(not won), earned, 0, (120 if won else 35), earned, pname))
+                                         (int(won), int(not won), earned, 0, pname))
                             uidrow = conn.execute('SELECT id FROM users WHERE username=? COLLATE NOCASE', (pname,)).fetchone()
                             if uidrow:
                                 conn.execute('INSERT INTO match_history(user_id,mode,result,xp_earned,created_at) VALUES(?,?,?,?,?)',
@@ -1101,8 +893,8 @@ def handle(req, authenticated_user=None):
                         won = int(pdata.get('team') == room['winner_team'])
                         earned = 120 if won else 35
                         conn.execute('''UPDATE users SET wins=wins+?, losses=losses+?, kills=kills+?, deaths=deaths+?,
-                                        xp=xp+?, rank_points=rank_points+?, coins=coins+?, season_xp=season_xp+? WHERE username=? COLLATE NOCASE''',
-                                     (won, 1-won, int(pdata.get('kills',0)), int(pdata.get('deaths',0)), earned, 20 if won else 0, (120 if won else 35), earned, pname))
+                                        xp=xp+?, rank_points=rank_points+? WHERE username=? COLLATE NOCASE''',
+                                     (won, 1-won, int(pdata.get('kills',0)), int(pdata.get('deaths',0)), earned, 20 if won else 0, pname))
                         uidrow = conn.execute('SELECT id FROM users WHERE username=? COLLATE NOCASE', (pname,)).fetchone()
                         if uidrow:
                             conn.execute('INSERT INTO match_history(user_id,mode,result,xp_earned,created_at) VALUES(?,?,?,?,?)',
@@ -1185,18 +977,20 @@ def client_thread(conn, addr):
 
 
 def main():
-    init_db()
-    print(f'NEON REVENGE online server listening on {HOST}:{PORT}')
-    print('Database:', DB_FILE)
+    # Legacy TCP mode for local testing only. Render should use the FastAPI app:
+    # uvicorn online_server:app --host 0.0.0.0 --port $PORT
     import socket
-    HOST = os.environ.get('HOST', '0.0.0.0')
-    PORT = int(os.environ.get('PORT', '5050'))
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
-        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        server.bind((HOST, PORT))
-        server.listen(50)
+    host = os.environ.get('HOST', '0.0.0.0')
+    port = int(os.environ.get('PORT', '5050'))
+    init_db()
+    print(f'NEON REVENGE legacy TCP server listening on {host}:{port}')
+    print('Database:', DB_FILE)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server_socket:
+        server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server_socket.bind((host, port))
+        server_socket.listen(50)
         while True:
-            conn, addr = server.accept()
+            conn, addr = server_socket.accept()
             threading.Thread(target=client_thread, args=(conn, addr), daemon=True).start()
 
 
@@ -1211,7 +1005,6 @@ if __name__ == '__main__':
 # ---------------------------------------------------------
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-from starlette.concurrency import run_in_threadpool
 
 app = FastAPI(title="NEON REVENGE ONLINE API", version="1.0.0")
 
@@ -1227,7 +1020,7 @@ def home():
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "NEON REVENGE", "features": "V9"}
+    return {"status": "ok", "service": "NEON REVENGE", "transport": "websocket"}
 
 @app.post("/api")
 async def api_action(request: Request):
@@ -1267,21 +1060,21 @@ async def websocket_match(websocket: WebSocket):
             return
         await websocket.send_json(response(True, "Connected.", authenticated=True))
         last_auth_refresh = time.monotonic()
-        last_match_update = 0.0
+        last_match_process = 0.0
+        match_interval = 1.0 / 25.0  # cap each connection at 25 processed updates/sec
         while True:
             payload = await websocket.receive_json()
             if not isinstance(payload, dict) or payload.get("action") != "match_update":
                 await websocket.send_json(response(False, "Unsupported realtime action."))
                 continue
-            # Cap server simulation work at 25 updates/sec per connection.
-            # Excess packets are dropped rather than queued, preventing backlog.
-            packet_now = time.monotonic()
-            if packet_now - last_match_update < (1.0 / 25.0):
+            now_mono = time.monotonic()
+            if now_mono - last_match_process < match_interval:
                 continue
-            last_match_update = packet_now
+            last_match_process = now_mono
+
             # Refresh session activity infrequently rather than querying SQLite
             # for every position/shooting update.
-            if packet_now - last_auth_refresh >= 60.0:
+            if now_mono - last_auth_refresh >= 60.0:
                 refreshed = await run_in_threadpool(get_user_by_token, token)
                 if not refreshed:
                     await websocket.send_json(response(False, "Session expired."))
